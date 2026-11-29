@@ -153,6 +153,9 @@ class InteractionMeshRetargeter:
         self.box_grip_penetration = 0.0
         self.hug_arm_weight = 0.0  # > 0: hold the arms' hug closure while the box is held
         self.hug_center_weight = 0.0  # pull of the palms' midpoint onto the box center while hugging
+        self.stance_floor_seq: np.ndarray | None = None  # (T, 2) bool: source [left, right] foot is on the floor
+        self.stance_floor_weight = 0.0  # exact penalty holding a stance foot's lowest sole sphere on the floor
+        self.stance_floor_rate = 0.01  # m per SQP iteration a stance foot above the floor must descend
         self.hug_gain: np.ndarray | None = None  # (T,) in [0, 1]: the hug terms' weight, eased around the held span
         self.hug_roll = (0.252, 1.43, 0.296, 1.36)  # box height m, shoulder roll rad, at two heights
         self.hug_elbow = (0.16, 0.98)  # elbow pitch and elbow yaw magnitude of the hug, rad
@@ -1026,6 +1029,28 @@ class InteractionMeshRetargeter:
                     accrued = Rotation.from_matrix(R_now @ R_last.T).as_rotvec()
                     foot_orient_terms.append(w_damp * cp.sum_squares(Jr @ dqa + accrued))
 
+        # Stance floor: a foot the source plants must rest on the floor. Hand and object targets a shorter robot
+        # cannot reach otherwise lift the whole body, since no other term fixes its height.
+        stance_slacks = []
+        if self.stance_floor_weight > 0 and self.stance_floor_seq is not None and not init_t:
+            t = min(max(frame_idx, 0), len(self.stance_floor_seq) - 1)
+            for k, side in enumerate(("left", "right")):
+                if not self.stance_floor_seq[t, k]:
+                    continue
+                self._body_rot(q, self._sole_body_ids(side)[0])  # restores FK(q)
+                clearances = [
+                    (float(self.robot_data.xpos[b][2]) - self._body_sphere_radius(b), b)
+                    for b in self._sole_body_ids(side)
+                ]
+                clearance, lowest = min(clearances)
+                if clearance <= self.penetration_tolerance:
+                    continue
+                Jz = self._calc_pos_jacobian(lowest)[2, self.q_a_indices]
+                sl = cp.Variable(nonneg=True)
+                stance_slacks.append(sl)
+                # capped descent with a slack: the toe-step guard or the trust region may forbid the full step
+                constraints += [Jz @ dqa <= -min(clearance, self.stance_floor_rate) + sl]
+
         # Non-penetration constraints with a capped per-iteration escape, because a source can start inside
         # geometry and full escape in one linearized step is infeasible.
         Js, phis = self._update_jacobians_and_phis_from_q(q)
@@ -1105,6 +1130,8 @@ class InteractionMeshRetargeter:
             _add_term("self_collision_slack", 500.0 * cp.sum(cp.hstack(sc_slacks)))
         if obj_slacks:
             _add_term("object_slack", self.object_slack_weight * cp.sum(cp.hstack(obj_slacks)))
+        if stance_slacks:
+            _add_term("stance_floor", self.stance_floor_weight * cp.sum(cp.hstack(stance_slacks)))
         if sc_soft:
             _add_term("self_collision_margin", self.self_collision_margin_weight * cp.sum(cp.hstack(sc_soft)))
         if ground_soft:
@@ -1564,6 +1591,23 @@ class InteractionMeshRetargeter:
         self.robot_data.qpos[:] = q
         mujoco.mj_forward(self.robot_model, self.robot_data)
         return self.robot_data.xmat[body_id].reshape(3, 3).copy()
+
+    def _body_sphere_radius(self, body_id: int) -> float:
+        """Radius of a body's collision sphere.
+
+        Args:
+            body_id: MuJoCo body id.
+
+        Returns:
+            The largest sphere radius among the body's colliding geoms, or 0 without one.
+        """
+        m = self.robot_model
+        radii = [
+            float(m.geom_size[g][0])
+            for g in range(m.ngeom)
+            if m.geom_bodyid[g] == body_id and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_SPHERE and m.geom_contype[g]
+        ]
+        return max(radii, default=0.0)
 
     def _sole_body_ids(self, side: str) -> list[int]:
         """Body ids of one foot's sole spheres, resolved on first use.

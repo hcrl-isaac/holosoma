@@ -1070,6 +1070,16 @@ def main(cfg: RetargetingConfig) -> None:
         )
 
     retargeter.foot_step_max_seq = toe_step_cap
+    if terms.stance_floor_weight > 0:
+        # the toe joints sit at the floor at their lowest (preprocessing), so their height is the foot's clearance
+        retargeter.stance_floor_seq = human_joints[:, _toe_idx, 2] < terms.stance_floor_height
+        retargeter.stance_floor_weight = terms.stance_floor_weight
+        logger.info(
+            "Stance floor: weight %.0f, source feet planted in %.0f%% / %.0f%% of frames",
+            terms.stance_floor_weight,
+            100 * retargeter.stance_floor_seq[:, 0].mean(),
+            100 * retargeter.stance_floor_seq[:, 1].mean(),
+        )
     # stance band follows the source toe's own per-frame travel (else a fixed 1 mm band)
     if terms.stick_band:
         retargeter.stick_tol_seq = np.maximum(_steps, retargeter.foot_sticking_tolerance)
