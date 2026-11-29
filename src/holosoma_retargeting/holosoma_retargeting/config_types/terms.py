@@ -138,9 +138,17 @@ class SolverTerms:
     box_grip_pad: int = 10
     """Frames the held span is widened by on each side, so the grasp forms before the lift and outlasts the set-down."""
     stance_floor_weight: float = 0.0
-    """Hold a foot the source plants on the floor (exact penalty on its lowest sole sphere's height, 0 = off)."""
+    """Hold a foot the source plants flat on the floor (exact penalty on its sole spheres' heights, 0 = off)."""
     stance_floor_height: float = 0.02
     """With the stance floor, a source toe joint below this height is planted, m."""
+    stance_floor_support: bool = True
+    """With the stance floor, the lower source foot is always planted: set False for motions with a flight phase."""
+    stance_floor_overlap: int = 2
+    """With the stance floor, frames a foot stays planted before and after the source plants it (support handover)."""
+    balance_weight: float = 0.0
+    """With the stance floor and both source feet planted, keep the centre of mass over the feet (0 = off)."""
+    balance_margin: float = 0.0
+    """With the balance term, distance the centre of mass stays inside the sole spheres' hull, m."""
     hug_arm_weight: float = 0.0
     """While the box grip is active, hold the shoulder roll and the elbows at the hug's closure (0 = off): a robot
     without wrists then reaches the box by bending, not by stretching its arms."""

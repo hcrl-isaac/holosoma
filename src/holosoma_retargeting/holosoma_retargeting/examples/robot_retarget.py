@@ -1072,8 +1072,19 @@ def main(cfg: RetargetingConfig) -> None:
     retargeter.foot_step_max_seq = toe_step_cap
     if terms.stance_floor_weight > 0:
         # the toe joints sit at the floor at their lowest (preprocessing), so their height is the foot's clearance
-        retargeter.stance_floor_seq = human_joints[:, _toe_idx, 2] < terms.stance_floor_height
+        _toe_z = human_joints[:, _toe_idx, 2]
+        retargeter.stance_floor_seq = _toe_z < terms.stance_floor_height
+        if terms.stance_floor_support:
+            retargeter.stance_floor_seq[np.arange(len(_toe_z)), _toe_z.argmin(axis=1)] = True
+        if terms.stance_floor_overlap > 0:
+            # both feet are down while support passes from one to the other, or the body hops for a frame
+            _kernel = np.ones(2 * terms.stance_floor_overlap + 1)
+            for _k in range(2):
+                _on = np.convolve(retargeter.stance_floor_seq[:, _k].astype(float), _kernel, mode="same")
+                retargeter.stance_floor_seq[:, _k] = _on > 0
         retargeter.stance_floor_weight = terms.stance_floor_weight
+        retargeter.balance_weight = terms.balance_weight
+        retargeter.balance_margin = terms.balance_margin
         logger.info(
             "Stance floor: weight %.0f, source feet planted in %.0f%% / %.0f%% of frames",
             terms.stance_floor_weight,
