@@ -143,6 +143,8 @@ class SolverTerms:
     """With the stance floor, a source toe joint below this height is planted, m."""
     stance_floor_support: bool = True
     """With the stance floor, the lower source foot is always planted: set False for motions with a flight phase."""
+    stance_floor_rate: float = 0.01
+    """With the stance floor, metres per solver iteration a planted foot above the floor descends (caps joint speed)."""
     stance_floor_overlap: int = 2
     """With the stance floor, frames a foot stays planted before and after the source plants it (support handover)."""
     balance_weight: float = 0.0

@@ -1083,6 +1083,7 @@ def main(cfg: RetargetingConfig) -> None:
                 _on = np.convolve(retargeter.stance_floor_seq[:, _k].astype(float), _kernel, mode="same")
                 retargeter.stance_floor_seq[:, _k] = _on > 0
         retargeter.stance_floor_weight = terms.stance_floor_weight
+        retargeter.stance_floor_rate = terms.stance_floor_rate
         retargeter.balance_weight = terms.balance_weight
         retargeter.balance_margin = terms.balance_margin
         logger.info(
