@@ -1,4 +1,4 @@
-"""Named solver-term presets: the two validated T1 routes."""
+"""Named solver-term presets: the validated T1 routes, and the T2 interaction route."""
 
 from __future__ import annotations
 
@@ -46,5 +46,21 @@ PRESETS: dict[str, dict] = {
         arm_plane_weight=0.5,
         body_contact_root=60.0,
         elbow_cap=1.6,
+    ),
+    # the T1 interaction route on the T2, without the T1's hand-tuned joint regularizers
+    "t2_laplacian": dict(
+        _T1_COMMON,
+        self_collision="left_ankle_roll_link:right_ankle_roll_link",
+        t1_manual=False,
+        keypoint_weight=0.0,
+        joint_angle_weight=0.0,
+        joint_limit_weight=0.0,
+        pelvis_weight=0.0,
+        arm_weight=0.0,
+        swing_ankle_weight=0.0,
+        root_smooth=0.0,
+        accel_damp=0.0,
+        arm_plane_weight=0.5,
+        body_contact_root=60.0,
     ),
 }
