@@ -107,6 +107,8 @@ class SolverTerms:
     self_collision: str = ""
     """Body pairs kept apart, e.g. ``left_foot_link:right_foot_link,Shank_Left:Shank_Right``."""
     self_collision_tol: float = 0.01
+    self_collision_weight: float = 500.0
+    """Penalty per metre a pair stays closer than the tolerance."""
     self_collision_margin: float = 0.0
     """Soft repulsion starts inside this distance (m, 0 = off)."""
     self_collision_margin_weight: float = 100.0

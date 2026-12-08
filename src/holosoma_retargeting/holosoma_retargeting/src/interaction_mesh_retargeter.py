@@ -217,6 +217,7 @@ class InteractionMeshRetargeter:
         self.self_collision_escape = 0.02  # m per SQP iteration a violated pair may separate
         self.self_collision_margin = 0.0  # soft repulsion starts inside this distance (m, 0 = off)
         self.self_collision_margin_weight = 0.0
+        self.self_collision_weight = 500.0  # penalty per metre a pair stays closer than the tolerance
         self.ground_margin = 0.0  # soft cushion above the ground for non-foot bodies (m, 0 = off)
         self.body_contact_gain = 0.0  # temporal smoothing x (1 + gain * non-foot bodies on the ground)
         self.body_contact_root = 0.0  # root-orientation smoothing added per non-foot body on the ground
@@ -271,15 +272,17 @@ class InteractionMeshRetargeter:
 
         # Create complete limits with floating base (-inf, inf) and actuated joint limits
         n_floating_base = 7
-        joint_names = [self.robot_model.joint(i).name for i in range(self.robot_model.njnt)]
-        actuated_joints = [(i, name) for i, name in enumerate(joint_names) if name]  # Filter out None names
+        # by type, not by name: some models name their floating base
+        hinges = np.flatnonzero(self.robot_model.jnt_type != mujoco.mjtJoint.mjJNT_FREE)
+        if not np.array_equal(self.robot_model.jnt_qposadr[hinges], n_floating_base + np.arange(len(hinges))):
+            raise ValueError("the robot's joints must directly follow its floating base in qpos")
 
         large_number = 1e6
         complete_lower_limits = np.concatenate(
-            [-large_number * np.ones(n_floating_base), self.robot_model.jnt_range[[i for i, _ in actuated_joints], 0]]
+            [-large_number * np.ones(n_floating_base), self.robot_model.jnt_range[hinges, 0]]
         )
         complete_upper_limits = np.concatenate(
-            [large_number * np.ones(n_floating_base), self.robot_model.jnt_range[[i for i, _ in actuated_joints], 1]]
+            [large_number * np.ones(n_floating_base), self.robot_model.jnt_range[hinges, 1]]
         )
 
         self.q_a_lb = complete_lower_limits[self.q_a_indices]
@@ -1159,7 +1162,7 @@ class InteractionMeshRetargeter:
             _add_term("laplacian", cp.sum_squares(cp.multiply(sqrt_w3, lap_var - target_lap_vec)))
 
         if sc_slacks:
-            _add_term("self_collision_slack", 500.0 * cp.sum(cp.hstack(sc_slacks)))
+            _add_term("self_collision_slack", self.self_collision_weight * cp.sum(cp.hstack(sc_slacks)))
         if obj_slacks:
             _add_term("object_slack", self.object_slack_weight * cp.sum(cp.hstack(obj_slacks)))
         if stance_slacks:
@@ -1935,7 +1938,8 @@ class InteractionMeshRetargeter:
                 return {}, {}
 
         m, d = self.robot_model, self.robot_data
-        threshold = float(self.collision_detection_threshold)
+        # a pair farther than this cannot close within one step of the solve
+        threshold = min(float(self.collision_detection_threshold), self.self_collision_margin + 0.05)
 
         Js, phis = {}, {}
         fromto = np.zeros(6, dtype=float)

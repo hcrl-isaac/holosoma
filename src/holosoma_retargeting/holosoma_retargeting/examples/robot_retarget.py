@@ -904,6 +904,7 @@ def main(cfg: RetargetingConfig) -> None:
     # self-collision shaping: per-iteration escape cap, soft margin repulsion
     retargeter.self_collision_escape = terms.self_collision_escape
     retargeter.self_collision_margin = terms.self_collision_margin
+    retargeter.self_collision_weight = terms.self_collision_weight
     retargeter.self_collision_margin_weight = terms.self_collision_margin_weight
     retargeter.object_slack_weight = terms.object_slack_weight
     retargeter.object_clearance = terms.object_clearance
