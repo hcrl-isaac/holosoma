@@ -36,6 +36,8 @@ class MpcCfg:
     """Descent speed (m/s) that sets how soon it lands."""
     late_steps: tuple[int, int] = (2, 15)
     """Bounds on that delay, in whole-body steps."""
+    early_steps: int = 8
+    """An edge already on the floor this many steps or fewer before its landing counts as landed; 0 disables."""
     first_iters: int = 60
     iters: int = 3
     threads: int = 8
@@ -179,22 +181,38 @@ class CafeMpc:
             out.append(s)
         return out
 
-    def _landing_delay(self, i: int, x: np.ndarray) -> np.ndarray:
-        """Steps until each edge can bear load: nonzero where the schedule has it planted and it is in the air."""
+    def _measured_schedule(self, i: int, x: np.ndarray) -> np.ndarray | None:
+        """The schedule from step ``i`` on, corrected for soles that land late or early; None if none do."""
+        cfg, last = self.cfg, len(self.ref) - 1
         pin.framesForwardKinematics(self.model, self.data, x[: self.plant.nq])
         z = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]).reshape(4, 2).min(1) - SOLE_RADIUS
-        steps = np.clip(np.ceil(z / self.cfg.late_speed / self.cfg.dt), *self.cfg.late_steps).astype(int)
-        return np.where(self.ref.planted[i] & (z > self.cfg.late_height), steps, 0)
+        ahead = np.minimum(np.arange(i, i + cfg.whole_body_steps + 1), last)
+        planted = self.ref.planted[ahead].copy()
+        late = planted[0] & (z > cfg.late_height)
+        soon = planted[: cfg.early_steps + 1].any(0) & ~self.ref.planted[max(i - cfg.early_steps, 0) : i + 1].any(0)
+        early = soon & (z < 0.001)
+        if not (late | early).any():
+            return None
+        for e in np.flatnonzero(late):
+            steps = int(np.clip(np.ceil(z[e] / cfg.late_speed / cfg.dt), *cfg.late_steps))
+            planted[:steps, e] = False
+        for e in np.flatnonzero(early):
+            planted[: planted[:, e].argmax(), e] = True
+        return planted
 
     def _horizon(self, i: int, x: np.ndarray) -> list[Stage]:
         last = len(self.ref) - 1
         ahead = range(i, i + self.cfg.whole_body_steps + 1)
         stages = [self.whole[j] if j <= last else self.hold for j in ahead]
-        delay = self._landing_delay(i, x)
-        for k in range(delay.max() + 1 if delay.any() else 0):
-            j = min(i + k, last)
-            before = self.ref.planted[max(j - 1, 0)] & (k - 1 >= delay)
-            stages[k] = self._whole_body_stage(j, (self.ref.planted[j] & (k >= delay), before))
+        planted = self._measured_schedule(i, x)
+        if planted is not None:
+            before = np.vstack([planted[:1], planted[:-1]])
+            for k, j in enumerate(ahead):
+                changed = (planted[k] != self.ref.planted[min(j, last)]).any()
+                if k and j <= last:
+                    changed |= (before[k] != self.ref.planted[j - 1]).any()
+                if changed and j <= last:
+                    stages[k] = self._whole_body_stage(j, (planted[k], before[k]))
         if self.cfg.tail_steps:
             return stages[:-1] + self._tail(i + self.cfg.whole_body_steps)
         end = self._whole_body_stage(min(i + self.cfg.whole_body_steps, last))

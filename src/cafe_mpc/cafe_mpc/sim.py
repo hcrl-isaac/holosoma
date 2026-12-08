@@ -43,6 +43,7 @@ class MujocoPlant:
         model.dof_armature[self._v] = plant.armature
         model.dof_damping[:] = model.dof_frictionloss[:] = 0.0
         model.jnt_limited[ids] = 1
+        model.jnt_solref[ids], model.jnt_solimp[ids, :3] = (0.005, 1.0), (0.95, 0.99, 0.001)
         model.jnt_range[ids] = np.stack([plant.lower, plant.upper], axis=1)
         self.model, self.data, self.limit = model, mujoco.MjData(model), plant.effort_limit
         self._sole = {g: i for i, g in enumerate(soles)}
