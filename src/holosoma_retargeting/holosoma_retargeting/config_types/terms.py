@@ -89,6 +89,8 @@ class SolverTerms:
     """Acceleration damping on all rows."""
     joint_smooth: float = 0.0
     """Velocity smoothing on every actuated joint (per-joint weights below override)."""
+    settle_rounds: int = 0
+    """Most repeats of frame 0, with every term on, before frame 1 (0 = off)."""
     joint_speed_weight: float = 0.0
     """Penalty on joint steps faster than ``joint_speed_frac`` of the URDF's velocity limits (0 = off)."""
     joint_speed_frac: float = 0.8
@@ -162,6 +164,9 @@ class SolverTerms:
     hug_arm_weight: float = 0.0
     """While the box grip is active, hold the shoulder roll and the elbows at the hug's closure (0 = off): a robot
     without wrists then reaches the box by bending, not by stretching its arms."""
+    box_grip_fade_power: float = 0.0
+    """With ``box_grip_lift``, raise the eased gain to this power and apply it to the grip distance as well, so every
+    grip term fades to nothing; a term dropped while it still outweighs the mesh releases the body in one frame."""
     hug_ease: int = 15
     """With the hug or the flat palms, frames on each side of the held span over which their terms come and go."""
     hug_center_weight: float = 300.0

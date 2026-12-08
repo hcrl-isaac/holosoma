@@ -25,6 +25,8 @@ from holosoma_retargeting.config_types.retargeter import FootLockConfig, SelfCol
 logger = logging.getLogger(__name__)
 
 # Substrings identifying arm keypoints in a joint mapping, across source formats.
+# largest change of any coordinate (m or rad) between repeats of a settled first frame
+SETTLED_STEP = 0.004
 _ARM_KEYPOINT_PARTS = ("shoulder", "elbow", "wrist", "hand")
 
 # Foot points pushed out of the ball per side per frame. The deepest one drives the correction and the
@@ -121,6 +123,7 @@ class InteractionMeshRetargeter:
         # Setup weights and parameters
         self.laplacian_weights: float = 10
         self.smooth_weight = 0.2
+        self.settle_rounds = 0  # most repeats of frame 0 before frame 1
         self.joint_speed_weight = 0.0  # > 0: penalize joint steps beyond ``joint_speed_steps``
         self.joint_speed_rows = np.zeros(0, dtype=int)
         self.joint_speed_steps = np.zeros(0)  # largest step per frame of those rows, rad
@@ -152,6 +155,8 @@ class InteractionMeshRetargeter:
         self.box_grip_weight = 0.0
         self.box_grip_depth = 0.01
         self.box_grip_contact = 0.05
+        self.box_grip_gain_min = 0.01  # gain below which the eased grip terms are dropped
+        self.box_grip_eased = False  # the grip distance follows the gain too, instead of switching on at contact
         self.box_grip_keys: tuple[str, ...] = ("L_Wrist", "R_Wrist")
         self.box_grip_mode = "touched"
         self.box_grip_penetration = 0.0
@@ -782,6 +787,28 @@ class InteractionMeshRetargeter:
                     q_t_last2=retargeted_motions[-2] if len(retargeted_motions) >= 2 else None,
                     human_src_pts=human_mapped_joints_in_object,
                 )
+                # frame 0 solves without the terms that need a previous frame or a hold: repeat it with them on until
+                # it stands still, or the next frames spend their steps catching up
+                for _ in range(self.settle_rounds if i == 0 else 0):
+                    before = q
+                    q, cost = self.iterate(
+                        q_locked=q_locked_list[i],
+                        q_n=q,
+                        q_t_last=before,
+                        target_laplacian=target_laplacian,
+                        adj_list=adj_list,
+                        obj_pts_local=obj_pts_i,
+                        foot_sticking=foot_sticking_sequences[i],
+                        w_nominal_tracking=w_nominal_tracking,
+                        q_a_nominal=(q_nominal_list[i, self.q_a_indices] if q_nominal_list is not None else None),
+                        init_t=False,
+                        n_iter=10,
+                        frame_idx=i,
+                        q_t_last2=None,
+                        human_src_pts=human_mapped_joints_in_object,
+                    )
+                    if np.abs(q - before).max() < SETTLED_STEP:
+                        break
                 if self.debug:
                     robot_link_positions = self._get_robot_link_positions(
                         q, self.laplacian_match_links.values()
@@ -1406,11 +1433,17 @@ class InteractionMeshRetargeter:
             src = {hand: human_src_pts[robot_link_keys.index(hand)] - center for hand in keys}
             touching = {hand: self._box_surface_distance(src[hand], half) <= self.box_grip_contact for hand in keys}
             faces = {}
+            grip_gain = 1.0
             if self.box_grip_mode == "sides":
                 held = self.box_grip_held is not None and bool(
                     self.box_grip_held[min(frame_idx, len(self.box_grip_held) - 1)]
                 )
-                if len(keys) == 2 and (all(touching.values()) or held):
+                if self.box_grip_eased and self.box_grip_gain is not None:
+                    grip_gain = float(self.box_grip_gain[min(frame_idx, len(self.box_grip_gain) - 1)])
+                    gripping = grip_gain > self.box_grip_gain_min
+                else:
+                    gripping = all(touching.values()) or held
+                if len(keys) == 2 and gripping:
                     # the horizontal axis the hands straddle; the left hand takes the face on its own side
                     axis, sign = self._straddled_faces(src[keys[0]] - src[keys[1]], frame_idx)
                     faces = {keys[0]: (axis, sign), keys[1]: (axis, -sign)}
@@ -1421,12 +1454,13 @@ class InteractionMeshRetargeter:
                         faces[hand] = (axis, 1.0 if src[hand][axis] >= 0 else -1.0)
             for hand, (axis, sign) in faces.items():
                 along = sign * (J_OC_dict[hand][axis] @ dqa + p_OC_dict[hand][axis] - center[axis])
-                _add_term("box_grip", self.box_grip_weight * cp.square(along - (half[axis] - self.box_grip_depth)))
+                error = along - (half[axis] - self.box_grip_depth)
+                _add_term("box_grip", grip_gain * self.box_grip_weight * cp.square(error))
             # Flat palms: a wrist is free to turn about the palm point, so an edge or the back of the hand can meet the
             # box. Rotate the palm normal onto the held face's inward normal, leaving the spin about it free.
             if self.box_grip_palm_weight > 0 and self.box_grip_gain is not None and len(keys) == 2:
                 gain = float(self.box_grip_gain[min(frame_idx, len(self.box_grip_gain) - 1)])
-                if gain > 0.01:
+                if gain > self.box_grip_gain_min:
                     axis, sign = self._straddled_faces(src[keys[0]] - src[keys[1]], frame_idx)
                     w, x, y, z = q[-4:]
                     side_axis = Rotation.from_quat([x, y, z, w]).as_matrix()[:, axis] * sign
@@ -1461,7 +1495,7 @@ class InteractionMeshRetargeter:
             hug_gain = 0.0
             if self.hug_arm_weight > 0 and len(keys) == 2 and self.hug_gain is not None:
                 hug_gain = float(self.hug_gain[min(frame_idx, len(self.hug_gain) - 1)])
-            if hug_gain > 0.01:
+            if hug_gain > self.box_grip_gain_min:
                 roll = float(np.interp(2.0 * half[2], self.hug_roll[::2], self.hug_roll[1::2]))
                 targets = {
                     "Left_Shoulder_Roll": -roll,
@@ -1803,7 +1837,9 @@ class InteractionMeshRetargeter:
         gain = np.asarray(self.box_grip_gain)
         num_frames = min(num_frames, len(gain))
         faces = np.zeros((num_frames, 2))
-        edges = np.flatnonzero(np.diff(np.r_[0, (gain[:num_frames] > 0.01).astype(int), 0])).reshape(-1, 2)
+        edges = np.flatnonzero(np.diff(np.r_[0, (gain[:num_frames] > self.box_grip_gain_min).astype(int), 0])).reshape(
+            -1, 2
+        )
         for start, end in edges:
             mean = (gaps[start:end] * gain[start:end, None]).sum(axis=0)
             axis = int(np.argmax(np.abs(mean[:2])))

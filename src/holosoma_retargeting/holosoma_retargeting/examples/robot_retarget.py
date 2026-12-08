@@ -882,6 +882,7 @@ def main(cfg: RetargetingConfig) -> None:
         _smooth_rows(retargeter)[7:] = _jsm
         logger.info("Joint smoothing weight (all actuated): %.1f", _jsm)
 
+    retargeter.settle_rounds = terms.settle_rounds
     if terms.joint_speed_weight > 0:
         limits: dict[str, float] = {}
         for joint in ET.parse(retargeter.robot_model_path).getroot().findall("joint"):  # noqa: S314
@@ -1291,6 +1292,10 @@ def main(cfg: RetargetingConfig) -> None:
             window = np.hanning(2 * int(terms.hug_ease) + 3)[1:-1]
             gain = np.convolve(retargeter.box_grip_held.astype(float), window / window.sum(), mode="same")
             retargeter.box_grip_gain = np.clip(gain, 0.0, 1.0)
+            if terms.box_grip_fade_power > 0:
+                retargeter.box_grip_gain **= terms.box_grip_fade_power
+                retargeter.box_grip_gain_min = 1e-5
+                retargeter.box_grip_eased = True
             if terms.hug_arm_weight > 0:
                 retargeter.hug_gain = retargeter.box_grip_gain
         logger.info(
