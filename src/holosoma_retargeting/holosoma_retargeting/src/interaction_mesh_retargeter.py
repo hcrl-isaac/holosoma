@@ -121,6 +121,9 @@ class InteractionMeshRetargeter:
         # Setup weights and parameters
         self.laplacian_weights: float = 10
         self.smooth_weight = 0.2
+        self.joint_speed_weight = 0.0  # > 0: penalize joint steps beyond ``joint_speed_steps``
+        self.joint_speed_rows = np.zeros(0, dtype=int)
+        self.joint_speed_steps = np.zeros(0)  # largest step per frame of those rows, rad
         self.accel_damp_weight = 0.0  # acceleration damping: zero-cost at constant velocity (anti-oscillation)
         self.foot_step_max_seq: np.ndarray | None = (
             None  # optional (T, 2) [left, right] per-frame toe-step caps (flight phases)
@@ -152,8 +155,11 @@ class InteractionMeshRetargeter:
         self.box_grip_keys: tuple[str, ...] = ("L_Wrist", "R_Wrist")
         self.box_grip_mode = "touched"
         self.box_grip_penetration = 0.0
+        self.box_grip_palm_weight = 0.0  # > 0: turn each palm flat onto the face it holds
+        self.box_grip_palm_normal = (0.0, 0.0, -1.0)  # the way the palm faces, in the palm keypoint body's frame
+        self.box_grip_gain: np.ndarray | None = None  # (T,) in [0, 1]: the palm terms' weight, eased around a hold
         self.hug_arm_weight = 0.0  # > 0: hold the arms' hug closure while the box is held
-        self.hug_center_weight = 0.0  # pull of the palms' midpoint onto the box center while hugging
+        self.hug_center_weight = 0.0  # pull of the palms onto the box center (hug) or their faces' middles (flat palms)
         self.stance_floor_seq: np.ndarray | None = None  # (T, 2) bool: source [left, right] foot is on the floor
         self.stance_floor_weight = 0.0  # exact penalty holding a stance foot's sole spheres on the floor
         self.stance_floor_rate = 0.01  # m per SQP iteration a stance foot above the floor must descend
@@ -165,6 +171,8 @@ class InteractionMeshRetargeter:
         self.object_slack_weight = 0.0  # 0 = hard robot-object non-penetration
         self.object_clearance = 0.0
         self._hand_object_bodies: tuple[frozenset[int], int] | None = None
+        self.box_grip_center_band = 0.3  # flat palms: how far off a face's middle a palm may sit, of the half extent
+        self._held_faces: np.ndarray | None = None  # (T, 2) face axis and the left palm's side, one choice per hold
         self.box_grip_held: np.ndarray | None = None  # (T,) frames the box must be held whatever the source hands do
         self._box_local: tuple[np.ndarray, np.ndarray] | None = None
         self.foot_orient_weight = 0.0  # stance-engagement foot angular-rate damping (0 = off, see _foot_orient_damp)
@@ -691,6 +699,9 @@ class InteractionMeshRetargeter:
         tetrahedra = []
         obj_pts_demo_list = []  # scaled object pts
         obj_pts_list = []  # original size object pts
+
+        if self.box_grip_palm_weight > 0 and self.box_grip_gain is not None:
+            self._held_faces = self._choose_held_faces(human_joint_motions, object_poses, num_frames)
 
         print(f"\nStarting motion retargeting for {num_frames} frames...")
 
@@ -1241,6 +1252,12 @@ class InteractionMeshRetargeter:
                 # if a full matrix was supplied, fall back to quad_form
                 _add_term("smooth_quad", cp.quad_form(dqa - dqa_smooth, Wsmooth))
 
+        # Joint speed: a term that switches on can move a joint its whole way in one frame. Soft, so always feasible.
+        if self.joint_speed_weight > 0 and not init_t:
+            step = dqa[self.joint_speed_rows] - dqa_smooth[self.joint_speed_rows]
+            excess = cp.pos(cp.abs(step) - self.joint_speed_steps)
+            _add_term("joint_speed", self.joint_speed_weight * cp.sum_squares(excess))
+
         # Joint-limit barrier: the hard box admits solutions pinned at a stop, with no control headroom
         # left. The one-sided hinge is zero outside `margin` of a stop, so the range interior is undistorted.
         if self.joint_limit_barrier_weight > 0 and self.joint_limit_barrier_margin > 0:
@@ -1392,9 +1409,7 @@ class InteractionMeshRetargeter:
                 )
                 if len(keys) == 2 and (all(touching.values()) or held):
                     # the horizontal axis the hands straddle; the left hand takes the face on its own side
-                    gap = src[keys[0]] - src[keys[1]]
-                    axis = int(np.argmax(np.abs(gap[:2])))
-                    sign = 1.0 if gap[axis] >= 0 else -1.0
+                    axis, sign = self._straddled_faces(src[keys[0]] - src[keys[1]], frame_idx)
                     faces = {keys[0]: (axis, sign), keys[1]: (axis, -sign)}
             else:
                 for hand in keys:
@@ -1404,6 +1419,39 @@ class InteractionMeshRetargeter:
             for hand, (axis, sign) in faces.items():
                 along = sign * (J_OC_dict[hand][axis] @ dqa + p_OC_dict[hand][axis] - center[axis])
                 _add_term("box_grip", self.box_grip_weight * cp.square(along - (half[axis] - self.box_grip_depth)))
+            # Flat palms: a wrist is free to turn about the palm point, so an edge or the back of the hand can meet the
+            # box. Rotate the palm normal onto the held face's inward normal, leaving the spin about it free.
+            if self.box_grip_palm_weight > 0 and self.box_grip_gain is not None and len(keys) == 2:
+                gain = float(self.box_grip_gain[min(frame_idx, len(self.box_grip_gain) - 1)])
+                if gain > 0.01:
+                    axis, sign = self._straddled_faces(src[keys[0]] - src[keys[1]], frame_idx)
+                    w, x, y, z = q[-4:]
+                    side_axis = Rotation.from_quat([x, y, z, w]).as_matrix()[:, axis] * sign
+                    # palms at different heights would tip the box as they squeeze: keep each near its face's middle
+                    in_face = [i for i in range(3) if i != axis]
+                    for hand, hand_sign in zip(keys, (sign, -sign)):
+                        # only once it is beside its face: pulled from in front of the box, it would stick there
+                        if hand_sign * (p_OC_dict[hand][axis] - center[axis]) < half[axis]:
+                            continue
+                        off = J_OC_dict[hand][in_face] @ dqa + p_OC_dict[hand][in_face] - center[in_face]
+                        excess = cp.pos(cp.abs(off) - self.box_grip_center_band * half[in_face])
+                        _add_term("box_grip_center", gain * self.hug_center_weight * cp.sum_squares(excess))
+                    for hand, target in ((keys[0], -side_axis), (keys[1], side_axis)):
+                        bid = mujoco.mj_name2id(
+                            self.robot_model, mujoco.mjtObj.mjOBJ_BODY, self.laplacian_match_links[hand]
+                        )
+                        normal_now = self._body_rot(q, bid) @ np.asarray(self.box_grip_palm_normal)
+                        turn = np.cross(normal_now, target)
+                        sin_a = float(np.linalg.norm(turn))
+                        if sin_a < 1e-8:
+                            continue
+                        error = turn / sin_a * float(np.arctan2(sin_a, float(np.dot(normal_now, target))))
+                        keep_tilt = np.eye(3) - np.outer(normal_now, normal_now)
+                        Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
+                        _add_term(
+                            "box_grip_palm",
+                            gain * self.box_grip_palm_weight * cp.sum_squares(keep_tilt @ (Jr @ dqa - error)),
+                        )
             # Hug: a robot without wrists holds a box by a fixed closure of the shoulder roll and the elbows, loaded
             # in every joint. With the closure held, the palms reach the faces only by the trunk, legs and shoulder
             # pitch moving, so the robot bends to the box rather than stretching its arms to it.
@@ -1732,6 +1780,40 @@ class InteractionMeshRetargeter:
         mesh = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MESH, f"{self.object_name}_mesh")
         by_mesh = [g for g in range(m.ngeom) if mesh >= 0 and m.geom_dataid[g] == mesh]
         return by_mesh[0] if by_mesh else mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, self.object_name)
+
+    def _choose_held_faces(self, human_joints: np.ndarray, object_poses: np.ndarray, num_frames: int) -> np.ndarray:
+        """Per frame, the horizontal box axis the source hands straddle and the left hand's side, fixed within a hold.
+
+        Args:
+            human_joints: Source keypoints, ``(T, J, 3)``.
+            object_poses: Source object poses (translation, quaternion), ``(T, 7)``.
+            num_frames: Frames to solve.
+        """
+        names = list(self.laplacian_match_links)
+        hands = [self.smplh_mapped_joint_indices[names.index(key)] for key in self.box_grip_keys]
+        gaps = np.zeros((num_frames, 3))
+        for t in range(num_frames):
+            left, right = transform_points_world_to_local(
+                object_poses[t, 3:], object_poses[t, :3], human_joints[t, hands]
+            )
+            gaps[t] = left - right
+        gain = np.asarray(self.box_grip_gain)
+        num_frames = min(num_frames, len(gain))
+        faces = np.zeros((num_frames, 2))
+        edges = np.flatnonzero(np.diff(np.r_[0, (gain[:num_frames] > 0.01).astype(int), 0])).reshape(-1, 2)
+        for start, end in edges:
+            mean = (gaps[start:end] * gain[start:end, None]).sum(axis=0)
+            axis = int(np.argmax(np.abs(mean[:2])))
+            faces[start:end] = axis, 1.0 if mean[axis] >= 0 else -1.0
+        return faces
+
+    def _straddled_faces(self, gap: np.ndarray, frame_idx: int) -> tuple[int, float]:
+        """The horizontal axis the hands straddle and the left hand's side: the hold's choice, else this frame's."""
+        if self._held_faces is not None and self._held_faces[min(frame_idx, len(self._held_faces) - 1), 1] != 0:
+            axis, sign = self._held_faces[min(frame_idx, len(self._held_faces) - 1)]
+            return int(axis), float(sign)
+        axis = int(np.argmax(np.abs(gap[:2])))
+        return axis, 1.0 if gap[axis] >= 0 else -1.0
 
     def _object_box(self) -> tuple[np.ndarray, np.ndarray]:
         """Center and half extents of the object's mesh in its body frame, as the (possibly scaled) model has it."""

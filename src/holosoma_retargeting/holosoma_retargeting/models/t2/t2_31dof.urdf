@@ -1946,7 +1946,7 @@
     </inertial>
   </link>
   <joint name="left_palm_link_joint" type="fixed">
-    <origin xyz="0 0.0761 0.0017" />
+    <origin xyz="0 0.117 0.0017" />
     <parent link="left_wrist_roll_link" />
     <child link="left_palm_link" />
   </joint>
@@ -1958,7 +1958,7 @@
     </inertial>
   </link>
   <joint name="right_palm_link_joint" type="fixed">
-    <origin xyz="0 -0.0761 0.0017" />
+    <origin xyz="0 -0.117 0.0017" />
     <parent link="right_wrist_roll_link" />
     <child link="right_palm_link" />
   </joint>
