@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
+from xml.etree import ElementTree as ET
 
 import mujoco
 import numpy as np
@@ -81,6 +82,8 @@ DEFAULT_SAVE_DIRS = {
 _OBJECT_SCALE_AUGMENTED = np.array([1.0, 1.0, 1.2])
 _OBJECT_SCALE_NORMAL = np.array([1.0, 1.0, 1.0])
 _AUGMENTATION_TRANSLATION = np.array([0.2, 0.0, 0.0])
+
+SOURCE_FPS = 30.0  # frame rate of the source clips and the solve
 
 # Toe-step cap floor (m/frame at 30 fps) and how far the source's own toe speed may be exceeded.
 DEFAULT_TOE_STEP_CAP = 0.075
@@ -879,6 +882,18 @@ def main(cfg: RetargetingConfig) -> None:
         _smooth_rows(retargeter)[7:] = _jsm
         logger.info("Joint smoothing weight (all actuated): %.1f", _jsm)
 
+    if terms.joint_speed_weight > 0:
+        limits: dict[str, float] = {}
+        for joint in ET.parse(retargeter.robot_model_path).getroot().findall("joint"):  # noqa: S314
+            limit = joint.find("limit")
+            if joint.get("type") == "revolute" and limit is not None:
+                limits[joint.attrib["name"]] = float(limit.attrib["velocity"])
+        names = tuple(n for n in limits if len(retargeter._resolve_joint_rows((n,))))
+        retargeter.joint_speed_weight = terms.joint_speed_weight
+        retargeter.joint_speed_rows = retargeter._resolve_joint_rows(names)
+        retargeter.joint_speed_steps = terms.joint_speed_frac * np.array([limits[n] for n in names]) / SOURCE_FPS
+        logger.info("Joint speed: %d joints kept under %.2f of their limits", len(names), terms.joint_speed_frac)
+
     # the upper-arm twist (T1 Elbow_Pitch) is unobserved by keypoints and can flip between the two
     # elbow-swivel solutions in one frame
     _tws = terms.twist_smooth
@@ -1260,6 +1275,7 @@ def main(cfg: RetargetingConfig) -> None:
         retargeter.box_grip_keys = tuple(k.strip() for k in terms.box_grip_keys.split(",") if k.strip())
         retargeter.box_grip_mode = terms.box_grip_mode
         retargeter.box_grip_penetration = terms.box_grip_penetration
+        retargeter.box_grip_palm_weight = terms.box_grip_palm_weight
         retargeter.hug_arm_weight = terms.hug_arm_weight
         retargeter.hug_center_weight = terms.hug_center_weight
         if terms.box_grip_lift > 0:
@@ -1270,11 +1286,12 @@ def main(cfg: RetargetingConfig) -> None:
                 [held[max(0, t - pad) : t + pad + 1].any() for t in range(len(held))], dtype=bool
             )
             logger.info("Box grip held span: %d of %d frames", int(retargeter.box_grip_held.sum()), len(held))
+            # the hug and the flat palms come on and go off over ``hug_ease`` frames each side, within the arms' speed
+            window = np.hanning(2 * int(terms.hug_ease) + 3)[1:-1]
+            gain = np.convolve(retargeter.box_grip_held.astype(float), window / window.sum(), mode="same")
+            retargeter.box_grip_gain = np.clip(gain, 0.0, 1.0)
             if terms.hug_arm_weight > 0:
-                # the hug comes on and goes off over ``hug_ease`` frames each side, so the arms close within their speed
-                window = np.hanning(2 * int(terms.hug_ease) + 3)[1:-1]
-                gain = np.convolve(retargeter.box_grip_held.astype(float), window / window.sum(), mode="same")
-                retargeter.hug_gain = np.clip(gain, 0.0, 1.0)
+                retargeter.hug_gain = retargeter.box_grip_gain
         logger.info(
             "Box grip (%s): weight %.0f, palms %.3f m inside the face within %.3f m of contact, keys %s",
             retargeter.box_grip_mode,

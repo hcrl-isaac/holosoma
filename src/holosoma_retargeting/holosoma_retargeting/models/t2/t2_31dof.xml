@@ -216,7 +216,7 @@
                         <geom name="left_pinky_distal_link_collision_1" class="collision" type="mesh" pos="0.01401 0 0.021124" quat="0.971859 0 0.235565 0" mesh="left_pinky_touch_link" />
                       </body>
                     </body>
-                    <body name="left_palm_link" pos="0 0.0761 0.0017">
+                    <body name="left_palm_link" pos="0 0.117 0.0017">
                       <inertial pos="0 0 0" mass="0.001" diaginertia="1e-7 1e-7 1e-7" />
                     </body>
                   </body>
@@ -326,7 +326,7 @@
                         <geom name="right_pinky_distal_link_collision_1" class="collision" type="mesh" pos="0.01401 0 0.021124" quat="0.971859 0 0.235565 0" mesh="right_pinky_touch_link" />
                       </body>
                     </body>
-                    <body name="right_palm_link" pos="0 -0.0761 0.0017">
+                    <body name="right_palm_link" pos="0 -0.117 0.0017">
                       <inertial pos="0 0 0" mass="0.001" diaginertia="1e-7 1e-7 1e-7" />
                     </body>
                   </body>

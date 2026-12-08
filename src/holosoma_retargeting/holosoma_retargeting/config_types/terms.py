@@ -89,6 +89,9 @@ class SolverTerms:
     """Acceleration damping on all rows."""
     joint_smooth: float = 0.0
     """Velocity smoothing on every actuated joint (per-joint weights below override)."""
+    joint_speed_weight: float = 0.0
+    """Penalty on joint steps faster than ``joint_speed_frac`` of the URDF's velocity limits (0 = off)."""
+    joint_speed_frac: float = 0.8
     twist_smooth: float = 0.0
     shoulder_smooth: float = 0.0
     body_contact_gain: float = 0.0
@@ -137,6 +140,9 @@ class SolverTerms:
     exerts no squeeze."""
     box_grip_pad: int = 10
     """Frames the held span is widened by on each side, so the grasp forms before the lift and outlasts the set-down."""
+    box_grip_palm_weight: float = 0.0
+    """With ``sides`` and ``box_grip_lift``, turn each palm flat onto the face it holds (0 = off): for robots with
+    wrists, whose hands can otherwise meet the box edge-on."""
     stance_floor_weight: float = 0.0
     """Hold a foot the source plants flat on the floor (exact penalty on its sole spheres' heights, 0 = off)."""
     stance_floor_height: float = 0.02
@@ -155,10 +161,10 @@ class SolverTerms:
     """While the box grip is active, hold the shoulder roll and the elbows at the hug's closure (0 = off): a robot
     without wrists then reaches the box by bending, not by stretching its arms."""
     hug_ease: int = 15
-    """With the hug, frames on each side of the held span over which its terms come on and go off."""
+    """With the hug or the flat palms, frames on each side of the held span over which their terms come and go."""
     hug_center_weight: float = 300.0
-    """With the hug, pull of the palms' midpoint onto the box center: soft, so the body leans to the box without
-    following every motion the source's arms gave it (the box is then placed between the palms)."""
+    """Pull of the palms' midpoint onto the box center (hug), soft, so the body leans to the box without following
+    every motion the source's arms gave it; with flat palms, of each palm toward the middle of its face."""
     box_grip_mode: Literal["touched", "sides"] = "touched"
     """Hold each palm on the face its source hand touches, or, while both hands touch, both palms on opposite side faces
     (the squeeze a fingerless hand needs)."""
