@@ -33,6 +33,8 @@ class MpcCfg:
     """Share of the floor's friction coefficient that plans may use."""
     palm_friction_margin: float = 0.6
     """Further share of it that palms may use on a box, which sets how hard they squeeze."""
+    min_force: float = 0.0
+    """Normal force the friction barrier keeps on every contact point, as a share of its force scale."""
     late_height: float = 0.003
     """Height (m) above which a sole edge the schedule has planted is planned as still landing."""
     late_speed: float = 0.5
@@ -115,6 +117,7 @@ class CafeMpc:
         w.u = np.full(plant.nu, cfg.torque)
         w.point = np.ones(3)
         w.landing, w.grasp = cfg.landing, cfg.grasp
+        w.min_force = cfg.min_force
         w.centroidal = np.repeat([cfg.com, cfg.momentum, cfg.angular_momentum], 3)
         w.centroidal_force = cfg.tail_force
         w.torque = Barrier(*cfg.torque_barrier)
