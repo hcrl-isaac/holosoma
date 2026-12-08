@@ -35,7 +35,7 @@ def build(robot: str, with_object: bool):
     rng = np.random.default_rng(1)
     w.q, w.v, w.u = rng.uniform(1, 5, plant.nv), rng.uniform(0.1, 1, plant.nv), rng.uniform(0.1, 1, plant.nu)
     w.point = np.array([10.0, 20.0, 30.0])
-    w.landing = 50.0
+    w.landing, w.grasp = 50.0, 30.0
     w.centroidal = rng.uniform(1, 5, 9)
     w.centroidal_force = 0.3
     for name in ("torque", "joint", "joint_vel", "friction", "clearance", "centroidal_friction"):

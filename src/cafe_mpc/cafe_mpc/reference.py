@@ -42,6 +42,20 @@ class ContactCfg:
 
 
 @dataclass
+class BoxTrack:
+    """When and where a box is touched."""
+
+    held: np.ndarray
+    """Palms on the box, both at once, shape (T,)."""
+    resting: np.ndarray
+    """Box corners on the floor, shape (T, 8), ordered as ``box.corners``."""
+    faces: tuple[tuple[int, int], tuple[int, int]]
+    """Axis and sign of the face each palm holds."""
+    grip: np.ndarray
+    """Where each pad sits on its face, in the box's frame, shape (2, 4, 3)."""
+
+
+@dataclass
 class Reference:
     """A clip at the MPC step, in Pinocchio's convention (quaternion xyzw, base velocity in the base frame)."""
 
@@ -53,6 +67,8 @@ class Reference:
     """Tracked points, shape (T, points, 3): the sole frames, then the palms."""
     planted: np.ndarray
     """Planted sole edges, shape (T, 4), ordered as ``RobotCfg.sole_frames``."""
+    box: BoxTrack | None = None
+    """The box's contacts; ``q``, ``v`` and ``a`` then end with its free-floating pose and motion."""
 
     def __len__(self) -> int:
         return len(self.q)
@@ -80,6 +96,14 @@ def load_qpos(path: Path, cfg: RobotCfg, joint_names: list[str]) -> tuple[np.nda
     order = [model.joint(i).name for i in range(1, model.njnt)]
     joints = qpos[:, 7 : 7 + len(order)][:, [order.index(n) for n in joint_names]]
     return np.hstack([qpos[:, :3], qpos[:, [4, 5, 6, 3]], joints]), float(data["fps"])
+
+
+def load_object(path: Path, n_joints: int) -> np.ndarray:
+    """Object position and quaternion xyzw, shape (T, 7), that follow the joints in a holosoma ``.npz``."""
+    pose = np.load(path, allow_pickle=False)["qpos"][:, 7 + n_joints :]
+    if pose.shape[1] != 7:
+        raise ValueError(f"{path} has no object")
+    return pose[:, [0, 1, 2, 4, 5, 6, 3]]
 
 
 def _debounce(flag: np.ndarray, length: int) -> np.ndarray:
@@ -154,6 +178,11 @@ def make_reference(
     contact = contact or ContactCfg()
     t = np.arange(len(qpos)) / fps
     ts = np.arange(0.0, t[-1] + 1e-9, dt)
+    over = np.degrees(np.maximum(qpos[:, 7:] - limits[1], limits[0] - qpos[:, 7:]).max(0))
+    if over.max() > 5:
+        raise ValueError(
+            f"joint {int(over.argmax())} is {over.max():.0f} degrees past its limit: not this robot's clip"
+        )
     joints = np.clip(qpos[:, 7:], *limits)
     quat = qpos[:, 3:7].copy()
     flips = np.cumprod(np.where((quat[1:] * quat[:-1]).sum(1) < 0, -1.0, 1.0))

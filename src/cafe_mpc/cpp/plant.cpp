@@ -39,7 +39,8 @@ Plant::Plant(const std::string &urdf, double object_mass,
 }
 
 int Plant::add_contact(const std::string &frame1, const std::string &body2,
-                       const Vec3 &point2, const Mat3 &rot2, double friction) {
+                       const Vec3 &point2, const Mat3 &rot2, double friction,
+                       double force_scale, double barrier) {
   if (!model.existFrame(frame1))
     throw std::invalid_argument("no frame " + frame1);
   const auto &f = model.frames[model.getFrameId(frame1)];
@@ -55,8 +56,21 @@ int Plant::add_contact(const std::string &frame1, const std::string &body2,
   c.point2 = point2;
   c.rot2 = rot2;
   c.friction = friction;
+  c.force_scale = force_scale;
+  c.barrier = barrier;
   contacts.push_back(c);
   return static_cast<int>(contacts.size()) - 1;
+}
+
+void Plant::add_frame(const std::string &name, const std::string &parent,
+                      const Vec3 &offset) {
+  if (!model.existFrame(parent))
+    throw std::invalid_argument("no frame " + parent);
+  const auto id = model.getFrameId(parent);
+  const auto f = model.frames[id];
+  model.addFrame(pin::Frame(name, f.parentJoint, id,
+                            f.placement * pin::SE3(Mat3::Identity(), offset),
+                            pin::OP_FRAME));
 }
 
 int Plant::add_point(const std::string &frame) {

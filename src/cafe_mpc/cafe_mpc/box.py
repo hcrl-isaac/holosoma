@@ -1,0 +1,254 @@
+"""A box carried between two palms: its contacts in the plant, and its reference."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pinocchio as pin
+from scipy.interpolate import CubicSpline
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial.transform import Rotation, RotationSpline
+
+from cafe_mpc._core import Plant
+from cafe_mpc.reference import BoxTrack, Reference
+from cafe_mpc.robots import RobotCfg
+
+PAD_RADIUS = 0.005
+"""Radius (m) of the spheres that stand for the palm's surface; contacts act at their centers."""
+PAD_SPREAD = (0.025, 0.03)
+"""Half distance (m) between a palm's pads, across and along the hand."""
+
+
+@dataclass(frozen=True)
+class BoxCfg:
+    """A uniform box whose frame is centered and aligned with its faces."""
+
+    size: tuple[float, float, float]
+    mass: float = 1.25
+    friction: float = 0.7
+    """Between palm and box, and box and floor."""
+
+    @property
+    def half(self) -> np.ndarray:
+        return 0.5 * np.array(self.size)
+
+    @property
+    def inertia(self) -> np.ndarray:
+        sq = np.array(self.size) ** 2
+        return self.mass / 12 * (sq.sum() - sq)
+
+    def corners(self) -> np.ndarray:
+        """Corner offsets, shape (8, 3)."""
+        return np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * self.half
+
+
+def pads(robot: RobotCfg, side: int) -> np.ndarray:
+    """Pad centers of one palm in its link, shape (4, 3); side 0 is left."""
+    x, y, z = robot.palm_center
+    grid = [[x + a * PAD_SPREAD[0], y + b * PAD_SPREAD[1], z + PAD_RADIUS] for a in (-1, 1) for b in (-1, 1)]
+    return np.array(grid) * [1, 1 if side == 0 else -1, 1]
+
+
+class BoxContacts:
+    """The contact ids a box adds to a plant: four pads per palm, then its eight corners on the floor."""
+
+    count = 16
+
+    def __init__(
+        self, robot: RobotCfg, plant: Plant, box: BoxCfg, track: BoxTrack, friction_margin: float, barrier: float
+    ):
+        assert robot.palm_links is not None
+        self.robot, self.box, self.track = robot, box, track
+        mu, weight = box.friction * friction_margin, 9.81 * box.mass
+        self.palm: list[int] = []
+        for side, (axis, sign) in enumerate(track.faces):
+            normal = sign * np.eye(3)[axis]
+            frame = np.column_stack([np.roll(np.eye(3)[axis], 1), np.zeros(3), normal])
+            frame[:, 1] = np.cross(normal, frame[:, 0])
+            for k, offset in enumerate(pads(robot, side)):
+                name = f"pad_{side}_{k}"
+                plant.add_frame(name, robot.palm_links[side], offset)
+                spot = self._surface(side, track.grip[side, k])
+                self.palm.append(plant.add_contact(name, "object", spot, frame, mu, 4 * weight, barrier))
+        self.corner: list[int] = []
+        for k, offset in enumerate(box.corners()):
+            plant.add_frame(f"corner_{k}", "object", offset)
+            self.corner.append(plant.add_contact(f"corner_{k}", friction=mu, force_scale=4 * weight))
+
+    def _surface(self, side: int, spot: np.ndarray) -> np.ndarray:
+        axis, sign = self.track.faces[side]
+        out = spot.copy()
+        out[axis] = sign * (self.box.half[axis] + PAD_RADIUS)
+        return out
+
+    def place(self, plant: Plant, model: pin.Model, data: pin.Data, x: np.ndarray | None) -> None:
+        """Put the palm contacts where the pads are on the box in state ``x``, or at the reference's grip."""
+        # a contact held to a spot the pad is not at would drag it along the face as the box turns
+        spots = self.track.grip
+        if x is not None:
+            pin.framesForwardKinematics(model, data, x[: model.nq])
+            pose = x[model.nq : model.nq + 7]
+            inv = Rotation.from_quat(pose[3:]).inv()
+            links = [data.oMf[model.getFrameId(f)] for f in self.robot.palm_links or ()]
+            spots = np.array(
+                [[inv.apply(m.act(p) - pose[:3]) for p in pads(self.robot, s)] for s, m in enumerate(links)]
+            )
+        for side in range(2):
+            for k in range(4):
+                plant.move_contact(self.palm[4 * side + k], self._surface(side, spots[side, k]))
+
+    def schedule(self, track: BoxTrack, i: int, near: int, hold: bool) -> tuple[list[int], list[int], list[int]]:
+        """Contact ids that are active, closing and open at step ``i``; with ``hold`` nothing closes."""
+        j = i if hold else max(i - 1, 0)
+        corner = np.array(self.corner)
+        active = corner[track.resting[i]].tolist()
+        closing = corner[track.resting[i] & ~track.resting[j]].tolist()
+        opened = corner[~track.resting[i]].tolist()
+        if track.held[i]:
+            active = self.palm + active
+            closing = closing if track.held[j] else self.palm + closing
+        elif track.held[max(i - near, 0) : i + near + 1].any():
+            # elsewhere the hand may be past the face's plane without touching the box
+            opened = opened + self.palm
+        return active, closing, opened
+
+    def load(self, model: pin.Model, data: pin.Data, ref: Reference, i: int) -> np.ndarray:
+        """Generalized force on the robot from carrying the box with both palms, for the first torque guess."""
+        rot = Rotation.from_quat(ref.q[i, model.nq + 3 : model.nq + 7])
+        acc = rot.apply(ref.a[i, model.nv : model.nv + 3]) + [0, 0, 9.81]
+        if ref.box is not None and ref.box.resting[i].any():
+            acc = np.zeros(3)
+        carry = 0.5 * self.box.mass * acc
+        squeeze = np.linalg.norm(carry) / self.box.friction * 1.5
+        out = np.zeros(model.nv)
+        pin.computeJointJacobians(model, data, ref.q[i, : model.nq])
+        pin.updateFramePlacements(model, data)
+        for side, (axis, sign) in enumerate(self.track.faces):
+            frame = model.getFrameId(self.robot.palm_links[side])  # type: ignore[index]
+            jac = pin.getFrameJacobian(model, data, frame, pin.LOCAL_WORLD_ALIGNED)
+            arm = data.oMf[frame].rotation @ pads(self.robot, side).mean(0)
+            force = squeeze * rot.apply(sign * np.eye(3)[axis]) - carry
+            out += jac[:3].T @ force + jac[3:].T @ np.cross(arm, force)
+        return out
+
+
+def _flat(pose: np.ndarray, box: BoxCfg) -> np.ndarray:
+    """The pose with its lowest face flat on the floor; position then quaternion xyzw."""
+    rot = Rotation.from_quat(pose[3:]).as_matrix()
+    axis = int(np.argmax(np.abs(rot[2])))
+    up = np.sign(rot[2, axis]) * rot[:, axis]
+    angle = np.cross(up, [0, 0, 1.0])
+    fix = Rotation.from_rotvec(angle / max(np.linalg.norm(angle), 1e-12) * np.arccos(np.clip(up[2], -1, 1)))
+    return np.r_[pose[:2], box.half[axis], (fix * Rotation.from_matrix(rot)).as_quat()]
+
+
+def _runs(flag: np.ndarray) -> list[tuple[int, int]]:
+    edges = np.flatnonzero(np.diff(np.r_[0, flag.astype(int), 0]))
+    return [(int(a), int(b)) for a, b in edges.reshape(-1, 2)]
+
+
+def attach_box(
+    ref: Reference,
+    model: pin.Model,
+    pose: np.ndarray,
+    fps: float,
+    robot: RobotCfg,
+    box: BoxCfg,
+    lift: float = 0.005,
+    reach: float = 0.01,
+    ease: float = 0.1,
+    smooth: float = 1.0,
+) -> Reference:
+    """Append a box to a reference and read when the palms hold it and when it rests on the floor.
+
+    Args:
+        ref: The robot's reference.
+        model: The robot.
+        pose: Box position and quaternion xyzw, shape (T, 7), from the same frames as the robot's clip.
+        fps: Their frame rate.
+        robot: The robot's cfg.
+        box: The box.
+        lift: Height (m) of the lowest corner below which the box rests.
+        reach: Distance (m) of a palm's surface from its face below which it holds.
+        ease: Time (s) over which a resting box's leveled pose blends into the carried one.
+        smooth: Standard deviation (frames) of the smoothing applied before differentiating.
+
+    Returns:
+        The reference with the box in it.
+    """
+    assert robot.palm_links is not None
+    dt, n = ref.dt, len(ref)
+    t, ts = np.arange(len(pose)) / fps, np.arange(n) * dt
+    quat = pose[:, 3:] * np.cumprod(np.r_[1.0, np.where((pose[1:, 3:] * pose[:-1, 3:]).sum(1) < 0, -1.0, 1.0)])[:, None]
+    track = gaussian_filter1d(np.hstack([pose[:, :3], quat]), smooth, axis=0, mode="nearest")
+    pos = CubicSpline(t, track[:, :3])(ts)
+    rot = RotationSpline(t, Rotation.from_quat(track[:, 3:]))(ts)
+
+    corners = np.einsum("tij,kj->tki", rot.as_matrix(), box.corners()) + pos[:, None]
+    low = corners[..., 2].min(1) < lift
+    for a, b in _runs(low):
+        if b - a < round(0.1 / dt):
+            low[a:b] = False
+    # each rest keeps one level pose, so the box does not creep before it is lifted or after it is put down
+    pose_out = np.hstack([pos, rot.as_quat()])
+    blend = round(ease / dt)
+    resting = np.zeros((n, 8), dtype=bool)
+    for a, b in _runs(low):
+        level = _flat(pose_out[a if a > 0 and b == n else b - 1 if a == 0 else (a + b) // 2].copy(), box)
+        offset_pos, level_rot = level[:3], Rotation.from_quat(level[3:])
+        for i in range(max(a - blend, 0), min(b + blend, n)):
+            away = max(a - i, i - b + 1, 0) / (blend + 1)
+            w = 0.5 + 0.5 * np.cos(np.pi * away)
+            here = Rotation.from_quat(pose_out[i, 3:])
+            pose_out[i, :3] += w * (offset_pos - pose_out[i, :3])
+            pose_out[i, 3:] = (Rotation.from_rotvec(w * (level_rot * here.inv()).as_rotvec()) * here).as_quat()
+        world = level_rot.apply(box.corners())
+        resting[a:b] = world[:, 2] < 0
+
+    data = model.createData()
+    links = [model.getFrameId(f) for f in robot.palm_links]
+    center = np.empty((n, 2, 3))
+    facing = np.empty((n, 2, 3))
+    spots = np.empty((n, 2, 4, 3))
+    for i in range(n):
+        pin.framesForwardKinematics(model, data, ref.q[i, : model.nq])
+        inv = Rotation.from_quat(pose_out[i, 3:]).inv()
+        for s, f in enumerate(links):
+            surface = pads(robot, s).mean(0) - [0, 0, PAD_RADIUS]
+            center[i, s] = inv.apply(data.oMf[f].act(surface) - pose_out[i, :3])
+            spots[i, s] = [inv.apply(data.oMf[f].act(p) - pose_out[i, :3]) for p in pads(robot, s)]
+            facing[i, s] = inv.apply(-data.oMf[f].rotation[:, 2])
+    carried = ~low
+    if not carried.any():
+        raise ValueError("the box is never lifted")
+    faces = []
+    for s in range(2):
+        mean = facing[carried, s].mean(0)
+        axis = int(np.argmax(np.abs(mean)))
+        faces.append((axis, -int(np.sign(mean[axis]))))
+    if faces[0][0] != faces[1][0] or faces[0][1] == faces[1][1]:
+        raise ValueError(f"the palms do not hold opposite faces: {faces}")
+    near = np.ones(n, dtype=bool)
+    for s, (axis, sign) in enumerate(faces):
+        inside = (np.abs(np.delete(center[:, s], axis, axis=1)) < np.delete(box.half, axis)).all(1)
+        near &= inside & (np.abs(sign * center[:, s, axis] - box.half[axis]) < reach)
+    held = carried.copy()
+    for a, b in _runs(near | carried):
+        if carried[a:b].any():
+            held[a:b] = True
+
+    joint = pin.Model()
+    joint.addJoint(0, pin.JointModelFreeFlyer(), pin.SE3.Identity(), "object")
+    v = np.array([pin.difference(joint, pose_out[i], pose_out[i + 1]) / dt for i in range(n - 1)])
+    v = np.vstack([v, v[-1]])
+    a = np.gradient(v, dt, axis=0)
+    return Reference(
+        dt,
+        np.hstack([ref.q, pose_out]),
+        np.hstack([ref.v, v]),
+        np.hstack([ref.a, a]),
+        ref.points,
+        ref.planted,
+        BoxTrack(held, resting, (faces[0], faces[1]), np.median(spots[carried], axis=0)),
+    )

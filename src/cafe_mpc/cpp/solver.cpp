@@ -122,10 +122,11 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
 
     // friction, on forces the dynamics just solved for
     if (weights.friction.eps > 0) {
-      const double scale = 1.0 / (mass * kGravity);
       Mat Jl(3, nv), Jw;
       for (size_t i = 0; i < s.active.size(); ++i) {
         const Contact &c = p.contacts[s.active[i]];
+        const double scale =
+            1.0 / (c.force_scale > 0 ? c.force_scale : mass * kGravity);
         const Vec3 f = w.lambda.segment<3>(3 * i);
         const Mat3 R =
             c.joint2 ? Mat3(w.data.oMi[c.joint2].rotation() * c.rot2) : c.rot2;
@@ -142,7 +143,8 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
           }
         }
         for (int r = 0; r < 5; ++r) {
-          const auto b = relaxed_barrier(z[r], weights.friction);
+          auto b = relaxed_barrier(z[r], weights.friction);
+          b.b *= c.barrier, b.db *= c.barrier, b.ddb *= c.barrier;
           n.cost += dt * b.b;
           if (!diff)
             continue;
@@ -279,11 +281,28 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
   for (int id : s.closing) {
     const double h = height(id, diff, g);
     n.cost += 0.5 * weights.landing * h * h;
+    if (const Contact &k = p.contacts[id]; k.joint2)
+      n.cost += 0.5 * weights.grasp *
+                (w.data.oMi[k.joint1].act(k.point1) -
+                 w.data.oMi[k.joint2].act(k.point2))
+                    .squaredNorm();
     if (!diff)
       continue;
     n.lx.head(nv) += weights.landing * h * g.transpose();
     n.lxx.topLeftCorner(nv, nv).noalias() +=
         weights.landing * g.transpose() * g;
+    const Contact &c = p.contacts[id];
+    if (!c.joint2 || weights.grasp <= 0)
+      continue;
+    const Vec3 e =
+        w.data.oMi[c.joint1].act(c.point1) - w.data.oMi[c.joint2].act(c.point2);
+    Mat J1(3, nv);
+    point_jacobian(p, w, c.joint1, c.point1, J1, nullptr);
+    point_jacobian(p, w, c.joint2, c.point2, Jl, nullptr);
+    J1 -= Jl;
+    n.lx.head(nv) += weights.grasp * J1.transpose() * e;
+    n.lxx.topLeftCorner(nv, nv).noalias() +=
+        weights.grasp * J1.transpose() * J1;
   }
   if (weights.clearance.eps > 0) {
     for (int id : s.open) {

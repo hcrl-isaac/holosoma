@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pinocchio as pin
 from scipy.optimize import nnls
+from scipy.spatial.transform import Rotation
 
 from cafe_mpc._core import Plant
+from cafe_mpc.box import BoxCfg, pads
 from cafe_mpc.mpc import Rollout
 from cafe_mpc.reference import Reference
 from cafe_mpc.robots import SOLE_RADIUS, RobotCfg
@@ -53,7 +57,42 @@ def missing_wrench(model: pin.Model, q, v, a, frames, planted, friction: float =
     return residual, torque
 
 
-def audit(robot: RobotCfg, plant: Plant, ref: Reference, roll: Rollout, friction: float = 0.7) -> dict:
+def box_audit(robot: RobotCfg, model: pin.Model, ref: Reference, roll: Rollout, box: BoxCfg) -> dict:
+    """How well the box followed its reference, and how the palms held it."""
+    assert ref.box is not None and robot.palm_links is not None
+    data, n = model.createData(), len(roll.u)
+    want, got = ref.q[:n, -7:], roll.q[:n, -7:]
+    held = ref.box.held[:n]
+    lifted = held & ~ref.box.resting[:n].any(1)
+    err = np.linalg.norm(got[:, :3] - want[:, :3], axis=1)
+    turn = (Rotation.from_quat(got[:, 3:]) * Rotation.from_quat(want[:, 3:]).inv()).magnitude()
+    links = [model.getFrameId(f) for f in robot.palm_links]
+    spot = np.empty((n, 2, 3))
+    for t in range(n):
+        pin.framesForwardKinematics(model, data, roll.q[t, : model.nq])
+        inv = Rotation.from_quat(got[t, 3:]).inv()
+        spot[t] = [inv.apply(data.oMf[f].act(pads(robot, s).mean(0)) - got[t, :3]) for s, f in enumerate(links)]
+    palm = np.abs(roll.force[:, 8:16].reshape(n, 2, 4, 3).sum(2))
+    squeeze = np.linalg.norm(palm, axis=-1)
+    some = lambda x: x if x.size else np.zeros(1)  # noqa: E731
+    slide = np.linalg.norm(spot - spot[np.argmax(lifted)], axis=-1)[lifted] if lifted.any() else np.zeros(1)
+    return {
+        "box_pos_err_mean_cm": float(100 * some(err[lifted]).mean()),
+        "box_pos_err_max_cm": float(100 * err.max()),
+        "box_rot_err_mean_deg": float(np.degrees(some(turn[lifted])).mean()),
+        "box_rot_err_max_deg": float(np.degrees(turn.max())),
+        "box_final_err_cm": float(100 * err[-1]),
+        "box_height_ok_frac": float((np.abs(got[:, 2] - want[:, 2]) < 0.1).mean()),
+        "palm_slide_max_cm": float(100 * slide.max()),
+        "palm_force_p50_n": float(np.median(some(squeeze[lifted]))),
+        "palm_force_max_n": float(squeeze.max()),
+        "grip_lost_frac": float((some(squeeze[lifted]).min(-1) < 0.5).mean()) if lifted.any() else 1.0,
+    }
+
+
+def audit(
+    robot: RobotCfg, plant: Plant, ref: Reference, roll: Rollout, friction: float = 0.7, box: BoxCfg | None = None
+) -> dict:
     """Compare a rollout with its reference.
 
     Args:
@@ -62,6 +101,7 @@ def audit(robot: RobotCfg, plant: Plant, ref: Reference, roll: Rollout, friction
         ref: The kinematic reference.
         roll: The MPC's rollout.
         friction: Friction coefficient the forces are judged by.
+        box: The box, if the clip carries one.
 
     Returns:
         Flat metrics; ``ref_`` ones describe the reference.
@@ -71,6 +111,11 @@ def audit(robot: RobotCfg, plant: Plant, ref: Reference, roll: Rollout, friction
     data = model.createData()
     frames = [model.getFrameId(f) for edge in robot.sole_frames() for f in edge]
     palms = [model.getFrameId(f) for f in robot.palms]
+    carried = box_audit(robot, model, ref, roll, box) if box else {}
+    # the rest looks at the robot alone
+    nq, nv = model.nq, model.nv
+    ref = replace(ref, q=ref.q[:, :nq], v=ref.v[:, :nv], a=ref.a[:, :nv])
+    roll = replace(roll, q=roll.q[:, :nq], v=roll.v[:, :nv], force=roll.force[:, :8])
     n = len(roll.u)
     planted = np.repeat(ref.planted[:n], 2, axis=1)
     res, tau = missing_wrench(model, ref.q[:n], ref.v[:n], ref.a[:n], frames, planted, friction)
@@ -115,6 +160,7 @@ def audit(robot: RobotCfg, plant: Plant, ref: Reference, roll: Rollout, friction
         "palm_err_mean_cm": float(100 * np.linalg.norm(hands - ref.points[:n, 8:], axis=-1).mean()),
         "plan_gap_p50": pct(roll.gaps, 50),
         "plan_gap_p95": pct(roll.gaps, 95),
+        **carried,
         "solve_ms_p50": pct(roll.solve_ms[1:], 50),
         "compute_s_per_s": float(sum(roll.solve_ms) / 1e3 / max(n * ref.dt, 1e-9)),
     }

@@ -27,6 +27,10 @@ class RobotCfg:
     """Pose tracking weight per joint; unmatched joints take 1."""
     effort: dict[str, float] = field(default_factory=dict)
     """Torque limits (N m) that replace the URDF's."""
+    palm_links: tuple[str, str] | None = None
+    """Left and right links that carry the palms, for robots that hold boxes between them."""
+    palm_center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    """Middle of the left palm's surface in its link, the surface facing -z; the right one mirrors y."""
     heel: tuple[int, int] = (1, 2)
     toe: tuple[int, int] = (3, 4)
 
@@ -76,6 +80,8 @@ ROBOTS: dict[str, RobotCfg] = {
         urdf=MODELS / "t2/t2_31dof.urdf",
         xml=MODELS / "t2/t2_31dof.xml",
         palms=("left_palm_link", "right_palm_link"),
+        palm_links=("left_wrist_roll_link", "right_wrist_roll_link"),
+        palm_center=(0.0, 0.117, -0.0203),
         armature={
             ".*head.*": 0.007209,
             ".*_shoulder_pitch_joint": 0.017,
@@ -92,18 +98,22 @@ ROBOTS: dict[str, RobotCfg] = {
 }
 
 
-def make_plant(cfg: RobotCfg, friction: float = 0.7) -> tuple[Plant, list[list[int]]]:
-    """Build the robot-only plant.
+def make_plant(
+    cfg: RobotCfg, friction: float = 0.7, object_mass: float = 0.0, object_inertia: np.ndarray | None = None
+) -> tuple[Plant, list[list[int]]]:
+    """Build the plant with its sole contacts.
 
     Args:
         cfg: The robot.
         friction: Sole friction coefficient the forces must respect.
+        object_mass: Mass (kg) of a free object to add; 0 adds none.
+        object_inertia: Its principal moments (kg m^2).
 
     Returns:
         The plant, tracking every sole frame then both palms as points, and contact ids grouped as
         :meth:`RobotCfg.sole_frames`.
     """
-    plant = Plant(str(cfg.urdf))
+    plant = Plant(str(cfg.urdf), object_mass, np.zeros(3) if object_inertia is None else object_inertia)
     names = plant.joint_names
     plant.armature = per_joint(names, cfg.armature, 0.0)
     plant.effort_limit = per_joint(names, cfg.effort, plant.effort_limit)

@@ -26,7 +26,13 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("params", &Plant::params)
       .def("add_contact", &Plant::add_contact, py::arg("frame"),
            py::arg("body2") = "world", py::arg("point2") = Vec3(Vec3::Zero()),
-           py::arg("rot2") = Mat3(Mat3::Identity()), py::arg("friction") = 0.7)
+           py::arg("rot2") = Mat3(Mat3::Identity()), py::arg("friction") = 0.7,
+           py::arg("force_scale") = 0.0, py::arg("barrier") = 1.0)
+      .def("move_contact",
+           [](Plant &p, int id, const Vec3 &point2) {
+             p.contacts.at(id).point2 = point2;
+           })
+      .def("add_frame", &Plant::add_frame)
       .def("add_point", &Plant::add_point)
       .def_property_readonly("joint_names",
                              [](const Plant &p) {
@@ -134,6 +140,7 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("u", &Weights::u)
       .def_readwrite("point", &Weights::point)
       .def_readwrite("landing", &Weights::landing)
+      .def_readwrite("grasp", &Weights::grasp)
       .def_readwrite("centroidal", &Weights::centroidal)
       .def_readwrite("centroidal_force", &Weights::centroidal_force)
       .def_readwrite("torque", &Weights::torque)

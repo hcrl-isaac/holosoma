@@ -9,6 +9,7 @@ import numpy as np
 import pinocchio as pin
 
 from cafe_mpc._core import Barrier, Options, Plant, Result, Solver, Stage, StageKind, Weights
+from cafe_mpc.box import BoxContacts
 from cafe_mpc.reference import Reference
 from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, per_joint
 from cafe_mpc.sim import MujocoPlant
@@ -30,6 +31,8 @@ class MpcCfg:
     """Its damping ratio. A frequency of 0 uses the solver's own feedback gains, which assume soles never lift."""
     friction_margin: float = 1.0
     """Share of the floor's friction coefficient that plans may use."""
+    palm_friction_margin: float = 0.6
+    """Further share of it that palms may use on a box, which sets how hard they squeeze."""
     late_height: float = 0.003
     """Height (m) above which a sole edge the schedule has planted is planned as still landing."""
     late_speed: float = 0.5
@@ -56,6 +59,16 @@ class MpcCfg:
     terminal: float = 10.0
     """Multiplies the tracking weights of the last whole-body stage, over one step."""
 
+    box_pos: float = 500.0
+    box_rot: float = 50.0
+    box_vel: float = 2.0
+    grasp: float = 500.0
+    """On each palm pad's distance from its spot on the box as the palms close."""
+    palm_barrier: float = 0.1
+    """Multiplies the friction barrier of the palm pads; the squeeze grows with its square root."""
+    palm_near: int = 10
+    """Steps around a grasp during which an open palm must stay outside its box face."""
+
     com: float = 200.0
     momentum: float = 10.0
     angular_momentum: float = 20.0
@@ -77,7 +90,7 @@ class Rollout:
     v: np.ndarray
     u: np.ndarray
     force: np.ndarray
-    """World force on each sole corner (N), shape (T, 8, 3)."""
+    """World force on each sole corner, then each palm pad and box corner if there are any (N), shape (T, n, 3)."""
     solve_ms: list[float] = field(default_factory=list)
     iters: list[int] = field(default_factory=list)
     gaps: list[float] = field(default_factory=list)
@@ -88,16 +101,20 @@ class Rollout:
 class CafeMpc:
     """Cascaded-fidelity MPC over one reference: whole-body stages, then centroidal ones."""
 
-    def __init__(self, robot: RobotCfg, plant: Plant, edges: list[list[int]], cfg: MpcCfg):
-        self.plant, self.edges, self.cfg = plant, edges, cfg
+    def __init__(
+        self, robot: RobotCfg, plant: Plant, edges: list[list[int]], cfg: MpcCfg, box: BoxContacts | None = None
+    ):
+        self.plant, self.edges, self.cfg, self.box, self.robot = plant, edges, cfg, box, robot
+        extra = 6 if box else 0
         w = Weights()
         w.q = np.concatenate(
             [cfg.base_pos, np.full(3, cfg.base_rot), cfg.joint * per_joint(plant.joint_names, robot.joint_weight, 1.0)]
+            + ([np.full(3, cfg.box_pos), np.full(3, cfg.box_rot)] if box else [])
         )
-        w.v = np.concatenate([np.full(6, cfg.base_vel), np.full(plant.nu, cfg.joint_vel)])
+        w.v = np.concatenate([np.full(6, cfg.base_vel), np.full(plant.nu, cfg.joint_vel), np.full(extra, cfg.box_vel)])
         w.u = np.full(plant.nu, cfg.torque)
         w.point = np.ones(3)
-        w.landing = cfg.landing
+        w.landing, w.grasp = cfg.landing, cfg.grasp
         w.centroidal = np.repeat([cfg.com, cfg.momentum, cfg.angular_momentum], 3)
         w.centroidal_force = cfg.tail_force
         w.torque = Barrier(*cfg.torque_barrier)
@@ -107,9 +124,10 @@ class CafeMpc:
         w.clearance = Barrier(*cfg.clearance_barrier)
         w.centroidal_friction = Barrier(*cfg.tail_friction_barrier)
         omega = 2 * np.pi * cfg.pd_frequency
-        free = np.zeros((plant.nu, 6))
+        free, rest = np.zeros((plant.nu, 6)), np.zeros((plant.nu, extra))
+        stiffness = plant.armature * omega**2
         self.pd = -np.hstack(
-            [free, np.diag(plant.armature * omega**2), free, np.diag(2 * cfg.pd_damping * plant.armature * omega)]
+            [free, np.diag(stiffness), rest, free, np.diag(2 * cfg.pd_damping * plant.armature * omega), rest]
         )
         opt = Options()
         opt.threads = cfg.threads
@@ -117,17 +135,21 @@ class CafeMpc:
         self.model = pin.buildModelFromUrdf(str(robot.urdf), pin.JointModelFreeFlyer())
         self.model.armature[6:] = plant.armature
         self.data = self.model.createData()
+        self.n_contacts = sum(map(len, edges)) + (box.count if box else 0)
 
     def _active(self, planted: np.ndarray) -> list[int]:
         return [c for e, on in zip(self.edges, planted) if on for c in e]
 
     def _torque_guess(self, ref: Reference, i: int) -> np.ndarray:
         """Torques that track the reference with the least contact force that balances the base."""
-        tau = pin.rnea(self.model, self.data, ref.q[i], ref.v[i], ref.a[i])
+        q = ref.q[i, : self.model.nq]
+        tau = pin.rnea(self.model, self.data, q, ref.v[i, : self.model.nv], ref.a[i, : self.model.nv])
+        if self.box and ref.box and ref.box.held[i]:
+            tau -= self.box.load(self.model, self.data, ref, i)
         active = np.flatnonzero(np.repeat(ref.planted[i], 2))
         u = tau[6:].copy()
         if len(active):
-            pin.computeJointJacobians(self.model, self.data, ref.q[i])
+            pin.computeJointJacobians(self.model, self.data, q)
             pin.updateFramePlacements(self.model, self.data)
             rows = [
                 pin.getFrameJacobian(self.model, self.data, f, pin.LOCAL_WORLD_ALIGNED)[:3]
@@ -146,12 +168,15 @@ class CafeMpc:
         self.c_ref = np.array([self.plant.centroidal(ref.q[i], ref.v[i]) for i in range(n)])
         self.whole = [self._whole_body_stage(i) for i in range(n)]
         # past the clip's end the robot holds its last pose
-        self.hold = self._whole_body_stage(n - 1, (ref.planted[-1], ref.planted[-1]))
+        self.hold = self._whole_body_stage(n - 1, (ref.planted[-1], ref.planted[-1]), hold=True)
         self.hold.v_ref = np.zeros(self.plant.nv)
         self.c_hold = self.plant.centroidal(ref.q[-1], np.zeros(self.plant.nv))
 
-    def _whole_body_stage(self, i: int, late: tuple[np.ndarray, np.ndarray] | None = None) -> Stage:
-        """The stage for step ``i``, with planted edges from ``late`` (this step's, the step before's) if given."""
+    def _whole_body_stage(self, i: int, late: tuple[np.ndarray, np.ndarray] | None = None, hold: bool = False) -> Stage:
+        """The stage for step ``i``, with planted edges from ``late`` (this step's, the step before's) if given.
+
+        With ``hold`` the box's contacts are as they were the step before.
+        """
         ref, cfg = self.ref, self.cfg
         planted, prev = late or (ref.planted[i], ref.planted[max(i - 1, 0)])
         s = Stage()
@@ -159,6 +184,9 @@ class CafeMpc:
         s.active = self._active(planted)
         s.closing = self._active(planted & ~prev)
         s.open = self._active(~planted)
+        if self.box and ref.box:
+            active, closing, opened = self.box.schedule(ref.box, i, cfg.palm_near, hold)
+            s.active, s.closing, s.open = s.active + active, s.closing + closing, s.open + opened
         s.q_ref, s.v_ref, s.u_ref = ref.q[i], ref.v[i], np.zeros(self.plant.nu)
         s.point_ref = ref.points[i].T
         s.point_weight = np.r_[np.where(np.repeat(planted, 2), cfg.planted_sole, cfg.sole), np.full(2, cfg.palm)]
@@ -184,7 +212,7 @@ class CafeMpc:
     def _measured_schedule(self, i: int, x: np.ndarray) -> np.ndarray | None:
         """The schedule from step ``i`` on, corrected for soles that land late or early; None if none do."""
         cfg, last = self.cfg, len(self.ref) - 1
-        pin.framesForwardKinematics(self.model, self.data, x[: self.plant.nq])
+        pin.framesForwardKinematics(self.model, self.data, x[: self.model.nq])
         z = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]).reshape(4, 2).min(1) - SOLE_RADIUS
         ahead = np.minimum(np.arange(i, i + cfg.whole_body_steps + 1), last)
         planted = self.ref.planted[ahead].copy()
@@ -204,6 +232,9 @@ class CafeMpc:
         last = len(self.ref) - 1
         ahead = range(i, i + self.cfg.whole_body_steps + 1)
         stages = [self.whole[j] if j <= last else self.hold for j in ahead]
+        if self.box and self.ref.box:
+            holding = self.ref.box.held[max(i - 1, 0) : i + 1].all()
+            self.box.place(self.plant, self.model, self.data, x if holding else None)
         planted = self._measured_schedule(i, x)
         if planted is not None:
             before = np.vstack([planted[:1], planted[:-1]])
@@ -248,7 +279,7 @@ class CafeMpc:
         u = res.us[k] + res.K[k] @ offset(stage, plan[k], x)
         u = np.clip(u, -self.plant.effort_limit, self.plant.effort_limit)
         _, lam = self.plant.forward(x[: self.plant.nq], x[self.plant.nq :], u, stage.active)
-        force = np.zeros((8, 3))
+        force = np.zeros((self.n_contacts, 3))
         force[stage.active] = lam.reshape(-1, 3)
         return self.solver.eval(stage, stages[k + 1], x, u, False)["xnext"], u, force
 

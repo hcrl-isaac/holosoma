@@ -27,6 +27,9 @@ struct Contact {
   Vec3 point2 = Vec3::Zero();
   Mat3 rot2 = Mat3::Identity();
   double friction = 0.7;
+  double force_scale = 0; // N, what the friction barrier measures forces by;
+                          // 0 = the whole system's weight
+  double barrier = 1;     // multiplies the friction barrier
 };
 
 struct TrackedPoint {
@@ -54,7 +57,11 @@ public:
   int ndx() const { return 2 * model.nv; }
 
   int add_contact(const std::string &frame1, const std::string &body2,
-                  const Vec3 &point2, const Mat3 &rot2, double friction);
+                  const Vec3 &point2, const Mat3 &rot2, double friction,
+                  double force_scale, double barrier);
+  // A point fixed at `offset` in an existing frame, to use as a contact.
+  void add_frame(const std::string &name, const std::string &parent,
+                 const Vec3 &offset);
   int add_point(const std::string &frame);
 
   pinocchio::Model model;
