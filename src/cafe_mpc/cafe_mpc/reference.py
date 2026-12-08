@@ -33,6 +33,12 @@ class ContactCfg:
     """Height (m) up to which the lowest edge is planted to supply it, however fast the retarget slides it."""
     min_time: float = 0.08
     """Shortest stance or swing (s) of an edge; shorter ones merge into their surroundings."""
+    drag: float = 0.1
+    """Distance (m) a planted foot's corners may slide or pivot in the retarget before a step is added for it."""
+    step_time: float = 0.24
+    """Duration (s) of an added step."""
+    step_height: float = 0.03
+    """Height (m) of an added step."""
 
 
 @dataclass
@@ -88,6 +94,38 @@ def _debounce(flag: np.ndarray, length: int) -> np.ndarray:
         if runs[i] >= length:
             return flag
         flag[edges[i] : edges[i + 1]] = ~flag[edges[i]]
+
+
+def _add_steps(planted: np.ndarray, points: np.ndarray, com: np.ndarray, dt: float, cfg: ContactCfg) -> None:
+    """Replace long drags of a planted foot by steps, taken while the other foot stands; edits both arrays in place."""
+    n = round(cfg.step_time / dt)
+    margin = round(cfg.min_time / dt)
+    lift = cfg.step_height * np.sin(np.pi * (np.arange(n) + 0.5) / n) ** 2
+    corners = points[:, :8].reshape(-1, 2, 4, 3).copy()
+    stand = lambda foot: planted[:, 2 * foot : 2 * foot + 2].any(1)  # noqa: E731
+    anchor = [0, 0]
+    for t in range(1, len(planted)):
+        for foot in (0, 1):
+            if not planted[t, 2 * foot : 2 * foot + 2].any():
+                anchor[foot] = t + 1
+                continue
+            path = corners[t, foot, :, :2] - corners[min(anchor[foot], t), foot, :, :2]
+            if np.linalg.norm(path, axis=1).max() < cfg.drag:
+                continue
+            # lift where the center of mass is nearest the standing foot
+            other = stand(1 - foot)
+            starts = [
+                a
+                for a in range(anchor[foot] + margin, t - n // 2)
+                if a + n + margin < len(planted) and other[a - margin : a + n + margin].all()
+            ]
+            if not starts:
+                continue
+            away = np.linalg.norm(com[:, :2] - corners[:, 1 - foot, :, :2].mean(1), axis=1)
+            a = min(starts, key=lambda a: away[a : a + n].mean())
+            planted[a : a + n, 2 * foot : 2 * foot + 2] = False
+            points[a : a + n, 4 * foot : 4 * foot + 4, 2] += lift[:, None]
+            anchor[foot] = a + n
 
 
 def make_reference(
@@ -154,4 +192,5 @@ def make_reference(
     unsupported = ~planted.any(1, keepdims=True) & (lift[:, None] > contact.support)
     planted |= unsupported & (lowest < contact.support_height) & (height < lowest + 0.01)
     planted = np.stack([_debounce(p, round(contact.min_time / dt)) for p in planted.T], axis=1)
+    _add_steps(planted, points, com, dt, contact)
     return Reference(dt, q, v, a, points, planted)

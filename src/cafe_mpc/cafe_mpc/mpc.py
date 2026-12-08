@@ -8,9 +8,10 @@ from dataclasses import dataclass, field
 import numpy as np
 import pinocchio as pin
 
-from cafe_mpc._core import Barrier, Options, Plant, Solver, Stage, StageKind, Weights
+from cafe_mpc._core import Barrier, Options, Plant, Result, Solver, Stage, StageKind, Weights
 from cafe_mpc.reference import Reference
-from cafe_mpc.robots import RobotCfg, per_joint
+from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, per_joint
+from cafe_mpc.sim import MujocoPlant
 
 
 @dataclass
@@ -23,6 +24,18 @@ class MpcCfg:
     tail_dt: float = 0.05
     replan: int = 2
     """Whole-body steps executed per solve."""
+    pd_frequency: float = 10.0
+    """Natural frequency (Hz) of the joint PD that follows a plan in the simulator, on the motor armature alone."""
+    pd_damping: float = 2.0
+    """Its damping ratio. A frequency of 0 uses the solver's own feedback gains, which assume soles never lift."""
+    friction_margin: float = 1.0
+    """Share of the floor's friction coefficient that plans may use."""
+    late_height: float = 0.003
+    """Height (m) above which a sole edge the schedule has planted is planned as still landing."""
+    late_speed: float = 0.5
+    """Descent speed (m/s) that sets how soon it lands."""
+    late_steps: tuple[int, int] = (2, 15)
+    """Bounds on that delay, in whole-body steps."""
     first_iters: int = 60
     iters: int = 3
     threads: int = 8
@@ -91,6 +104,11 @@ class CafeMpc:
         w.friction = Barrier(*cfg.friction_barrier)
         w.clearance = Barrier(*cfg.clearance_barrier)
         w.centroidal_friction = Barrier(*cfg.tail_friction_barrier)
+        omega = 2 * np.pi * cfg.pd_frequency
+        free = np.zeros((plant.nu, 6))
+        self.pd = -np.hstack(
+            [free, np.diag(plant.armature * omega**2), free, np.diag(2 * cfg.pd_damping * plant.armature * omega)]
+        )
         opt = Options()
         opt.threads = cfg.threads
         self.solver = Solver(plant, w, opt)
@@ -125,18 +143,23 @@ class CafeMpc:
         self.u_guess = np.array([self._torque_guess(ref, i) for i in range(n)])
         self.c_ref = np.array([self.plant.centroidal(ref.q[i], ref.v[i]) for i in range(n)])
         self.whole = [self._whole_body_stage(i) for i in range(n)]
+        # past the clip's end the robot holds its last pose
+        self.hold = self._whole_body_stage(n - 1, (ref.planted[-1], ref.planted[-1]))
+        self.hold.v_ref = np.zeros(self.plant.nv)
+        self.c_hold = self.plant.centroidal(ref.q[-1], np.zeros(self.plant.nv))
 
-    def _whole_body_stage(self, i: int) -> Stage:
+    def _whole_body_stage(self, i: int, late: tuple[np.ndarray, np.ndarray] | None = None) -> Stage:
+        """The stage for step ``i``, with planted edges from ``late`` (this step's, the step before's) if given."""
         ref, cfg = self.ref, self.cfg
-        prev = ref.planted[max(i - 1, 0)]
+        planted, prev = late or (ref.planted[i], ref.planted[max(i - 1, 0)])
         s = Stage()
         s.dt = cfg.dt
-        s.active = self._active(ref.planted[i])
-        s.closing = self._active(ref.planted[i] & ~prev)
-        s.open = self._active(~ref.planted[i])
+        s.active = self._active(planted)
+        s.closing = self._active(planted & ~prev)
+        s.open = self._active(~planted)
         s.q_ref, s.v_ref, s.u_ref = ref.q[i], ref.v[i], np.zeros(self.plant.nu)
         s.point_ref = ref.points[i].T
-        s.point_weight = np.r_[np.where(np.repeat(ref.planted[i], 2), cfg.planted_sole, cfg.sole), np.full(2, cfg.palm)]
+        s.point_weight = np.r_[np.where(np.repeat(planted, 2), cfg.planted_sole, cfg.sole), np.full(2, cfg.palm)]
         return s
 
     def _tail(self, start: int) -> list[Stage]:
@@ -146,20 +169,34 @@ class CafeMpc:
         proj.kind = StageKind.PROJECTION
         out, stride = [proj], round(cfg.tail_dt / cfg.dt)
         for k in range(cfg.tail_steps + 1):
-            i = min(start + k * stride, len(ref) - 1)
+            step = start + k * stride
+            i = min(step, len(ref) - 1)
             s = Stage()
             s.kind, s.dt = StageKind.CENTROIDAL, cfg.tail_dt
             s.active = self._active(ref.planted[i])
-            s.c_ref = self.c_ref[i]
+            s.c_ref = self.c_ref[i] if step == i else self.c_hold
             s.contact_pos = ref.points[i, :8][np.repeat(ref.planted[i], 2)].T
             out.append(s)
         return out
 
-    def _horizon(self, i: int) -> list[Stage]:
+    def _landing_delay(self, i: int, x: np.ndarray) -> np.ndarray:
+        """Steps until each edge can bear load: nonzero where the schedule has it planted and it is in the air."""
+        pin.framesForwardKinematics(self.model, self.data, x[: self.plant.nq])
+        z = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]).reshape(4, 2).min(1) - SOLE_RADIUS
+        steps = np.clip(np.ceil(z / self.cfg.late_speed / self.cfg.dt), *self.cfg.late_steps).astype(int)
+        return np.where(self.ref.planted[i] & (z > self.cfg.late_height), steps, 0)
+
+    def _horizon(self, i: int, x: np.ndarray) -> list[Stage]:
         last = len(self.ref) - 1
-        stages = [self.whole[min(i + k, last)] for k in range(self.cfg.whole_body_steps + 1)]
+        ahead = range(i, i + self.cfg.whole_body_steps + 1)
+        stages = [self.whole[j] if j <= last else self.hold for j in ahead]
+        delay = self._landing_delay(i, x)
+        for k in range(delay.max() + 1 if delay.any() else 0):
+            j = min(i + k, last)
+            before = self.ref.planted[max(j - 1, 0)] & (k - 1 >= delay)
+            stages[k] = self._whole_body_stage(j, (self.ref.planted[j] & (k >= delay), before))
         if self.cfg.tail_steps:
-            return stages[:-1] + self._tail(min(i + self.cfg.whole_body_steps, last))
+            return stages[:-1] + self._tail(i + self.cfg.whole_body_steps)
         end = self._whole_body_stage(min(i + self.cfg.whole_body_steps, last))
         end.weight = self.cfg.terminal
         return stages[:-1] + [end]
@@ -179,13 +216,40 @@ class CafeMpc:
             us = [o if s.active == t.active else u for u, o, s, t in zip(us, old_u, stages, tail)]
         return xs, us
 
-    def run(self, ref: Reference, sole_frames: list[str], max_drift: float = 0.5) -> Rollout:
-        """Track a whole reference.
+    def _execute(self, res: Result, stages: list[Stage], k: int, x: np.ndarray, sim: MujocoPlant | None):
+        """Apply step ``k`` of a plan with its feedback; returns the next state, the torque and the sole forces."""
+        plan, stage = res.xs, stages[k]
+        offset = self.solver.difference
+        if sim:
+            gain = self.pd if self.cfg.pd_frequency > 0 else res.K[k]
+            ahead = offset(stage, plan[k], plan[k + 1])
+            u, force = sim.step(
+                self.cfg.dt, lambda s, now: res.us[k] + gain @ (offset(stage, plan[k], now) - s * ahead)
+            )
+            return sim.state(), u, force
+        u = res.us[k] + res.K[k] @ offset(stage, plan[k], x)
+        u = np.clip(u, -self.plant.effort_limit, self.plant.effort_limit)
+        _, lam = self.plant.forward(x[: self.plant.nq], x[self.plant.nq :], u, stage.active)
+        force = np.zeros((8, 3))
+        force[stage.active] = lam.reshape(-1, 3)
+        return self.solver.eval(stage, stages[k + 1], x, u, False)["xnext"], u, force
+
+    def run(
+        self,
+        ref: Reference,
+        sole_frames: list[str],
+        steps: int | None = None,
+        max_drift: float = 0.5,
+        sim: MujocoPlant | None = None,
+    ) -> Rollout:
+        """Track a reference.
 
         Args:
             ref: The clip; its first state is where the plant starts.
             sole_frames: The sole contact frames, in contact-id order.
+            steps: How much of the reference to execute; plans see the rest. All of it by default.
             max_drift: Base distance from the reference (m) that counts as a failure.
+            sim: Simulator to control; without one the plans run through the solver's own contact model.
 
         Returns:
             The plant's trajectory, up to the failure if there was one.
@@ -197,9 +261,12 @@ class CafeMpc:
         us = [self._guess(k)[1] for k in range(n_wb)]
         states, controls, forces = [x], [], []
         last = None
+        if sim:
+            sim.reset(x[:nq], x[nq:])
         out = Rollout(*(np.empty(0),) * 4)
-        for i in range(0, len(ref) - 1, cfg.replan):
-            stages = self._horizon(i)
+        steps = min(steps or len(ref) - 1, len(ref) - 1)
+        for i in range(0, steps, cfg.replan):
+            stages = self._horizon(i, x)
             # the projection stage holds the whole-body state the tail starts from
             guess_x, guess_u = list(xs), list(us)
             if cfg.tail_steps:
@@ -217,13 +284,8 @@ class CafeMpc:
             out.solve_ms.append(1e3 * (time.perf_counter() - start))
             out.iters.append(res.iters)
             out.gaps.append(res.gap)
-            for k in range(min(cfg.replan, len(ref) - 1 - i)):
-                u = res.us[k] + res.K[k] @ self.solver.difference(stages[k], res.xs[k], x)
-                u = np.clip(u, -self.plant.effort_limit, self.plant.effort_limit)
-                _, lam = self.plant.forward(x[:nq], x[nq:], u, stages[k].active)
-                force = np.zeros((8, 3))
-                force[stages[k].active] = lam.reshape(-1, 3)
-                x = self.solver.eval(stages[k], stages[k + 1], x, u, False)["xnext"]
+            for k in range(min(cfg.replan, steps - i)):
+                x, u, force = self._execute(res, stages, k, x, sim)
                 states.append(x)
                 controls.append(u)
                 forces.append(force)
