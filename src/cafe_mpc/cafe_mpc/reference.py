@@ -1,0 +1,157 @@
+"""Kinematic retargets as MPC references: resampling, velocities, and a contact schedule read off the soles."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import pinocchio as pin
+from scipy.interpolate import CubicSpline
+from scipy.ndimage import gaussian_filter1d
+from scipy.spatial.transform import Rotation, RotationSpline
+
+from cafe_mpc.robots import SOLE_RADIUS, RobotCfg
+
+
+@dataclass
+class ContactCfg:
+    """When a sole edge counts as planted."""
+
+    height: float = 0.025
+    """Height (m) of the edge's lower corner below which it may be planted."""
+    speed: float = 0.35
+    """Speed (m/s) of the edge below which it may be planted."""
+    flat_height: float = 0.05
+    """Height (m) below which an edge follows its foot's other, planted edge, if it is also hardly moving."""
+    flat_speed: float = 0.12
+    """Vertical speed (m/s) that counts as hardly moving: a hovering heel, not one rolling up or down."""
+    support: float = 0.5
+    """Vertical force (body weights) the center of mass needs above which some edge must be planted."""
+    support_height: float = 0.06
+    """Height (m) up to which the lowest edge is planted to supply it, however fast the retarget slides it."""
+    min_time: float = 0.08
+    """Shortest stance or swing (s) of an edge; shorter ones merge into their surroundings."""
+
+
+@dataclass
+class Reference:
+    """A clip at the MPC step, in Pinocchio's convention (quaternion xyzw, base velocity in the base frame)."""
+
+    dt: float
+    q: np.ndarray
+    v: np.ndarray
+    a: np.ndarray
+    points: np.ndarray
+    """Tracked points, shape (T, points, 3): the sole frames, then the palms."""
+    planted: np.ndarray
+    """Planted sole edges, shape (T, 4), ordered as ``RobotCfg.sole_frames``."""
+
+    def __len__(self) -> int:
+        return len(self.q)
+
+
+def load_qpos(path: Path, cfg: RobotCfg, joint_names: list[str]) -> tuple[np.ndarray, float]:
+    """Read a retarget as (T, 7 + joints) in Pinocchio order.
+
+    Args:
+        path: A holosoma ``.npz`` (MuJoCo ``qpos``) or a ``.csv`` with named columns at 30 fps.
+        cfg: The robot, whose MJCF gives an ``.npz``'s joint order.
+        joint_names: Joint order to return.
+
+    Returns:
+        The configurations and their frame rate.
+    """
+    if path.suffix == ".csv":
+        with path.open() as f:
+            columns = f.readline().strip().split(",")
+        data = np.loadtxt(path, delimiter=",", skiprows=1)
+        return data[:, [columns.index(c) for c in ("x", "y", "z", "qx", "qy", "qz", "qw", *joint_names)]], 30.0
+    data = np.load(path, allow_pickle=False)
+    qpos = data["qpos"]
+    model = mujoco.MjModel.from_xml_path(str(cfg.xml))
+    order = [model.joint(i).name for i in range(1, model.njnt)]
+    joints = qpos[:, 7 : 7 + len(order)][:, [order.index(n) for n in joint_names]]
+    return np.hstack([qpos[:, :3], qpos[:, [4, 5, 6, 3]], joints]), float(data["fps"])
+
+
+def _debounce(flag: np.ndarray, length: int) -> np.ndarray:
+    """Flip runs shorter than ``length``, shortest first, leaving the first and last runs alone."""
+    flag = flag.copy()
+    while True:
+        edges = np.flatnonzero(np.diff(flag.astype(int))) + 1
+        if len(edges) < 2:
+            return flag
+        runs = np.diff(edges)
+        i = int(np.argmin(runs))
+        if runs[i] >= length:
+            return flag
+        flag[edges[i] : edges[i + 1]] = ~flag[edges[i]]
+
+
+def make_reference(
+    qpos: np.ndarray,
+    fps: float,
+    cfg: RobotCfg,
+    dt: float,
+    limits: tuple[np.ndarray, np.ndarray],
+    smooth: float = 1.0,
+    contact: ContactCfg | None = None,
+) -> Reference:
+    """Resample a retarget to the MPC step and read its contact schedule.
+
+    Args:
+        qpos: Configurations from :func:`load_qpos`.
+        fps: Their frame rate.
+        cfg: The robot.
+        dt: The MPC's whole-body step (s).
+        limits: Lower and upper joint limits the reference is clipped to.
+        smooth: Standard deviation (frames) of the smoothing applied before differentiating.
+        contact: Contact detection thresholds.
+
+    Returns:
+        The reference.
+    """
+    contact = contact or ContactCfg()
+    t = np.arange(len(qpos)) / fps
+    ts = np.arange(0.0, t[-1] + 1e-9, dt)
+    joints = np.clip(qpos[:, 7:], *limits)
+    quat = qpos[:, 3:7].copy()
+    flips = np.cumprod(np.where((quat[1:] * quat[:-1]).sum(1) < 0, -1.0, 1.0))
+    quat[1:] *= flips[:, None]
+    flat = np.hstack([qpos[:, :3], joints, quat])
+    if smooth > 0:
+        flat = gaussian_filter1d(flat, smooth, axis=0, mode="nearest")
+    nj = joints.shape[1]
+    lin = CubicSpline(t, flat[:, : 3 + nj])(ts)
+    rot = RotationSpline(t, Rotation.from_quat(flat[:, 3 + nj :]))(ts).as_quat()
+    q = np.hstack([lin[:, :3], rot, lin[:, 3:]])
+
+    model = pin.buildModelFromUrdf(str(cfg.urdf), pin.JointModelFreeFlyer())
+    data = model.createData()
+    v = np.array([pin.difference(model, q[i], q[i + 1]) / dt for i in range(len(q) - 1)])
+    v = np.vstack([v, v[-1]])
+    a = np.gradient(v, dt, axis=0)
+
+    frames = [model.getFrameId(f) for edge in cfg.sole_frames() for f in edge] + [
+        model.getFrameId(f) for f in cfg.palms
+    ]
+    points = np.empty((len(q), len(frames), 3))
+    com = np.empty((len(q), 3))
+    for i, qi in enumerate(q):
+        com[i] = pin.centerOfMass(model, data, qi)
+        pin.updateFramePlacements(model, data)
+        points[i] = [data.oMf[f].translation for f in frames]
+
+    height = points[:, :8, 2].reshape(-1, 4, 2).min(2) - SOLE_RADIUS
+    vel = np.gradient(points[:, :8].reshape(-1, 4, 2, 3).mean(2), dt, axis=0)
+    planted = (height < contact.height) & (np.linalg.norm(vel, axis=2) < contact.speed)
+    hovering = (height < contact.flat_height) & (np.abs(vel[..., 2]) < contact.flat_speed)
+    planted |= hovering & planted[:, [1, 0, 3, 2]]
+    lift = 1 + gaussian_filter1d(np.gradient(np.gradient(com[:, 2], dt), dt), 0.02 / dt) / 9.81
+    lowest = height.min(1, keepdims=True)
+    unsupported = ~planted.any(1, keepdims=True) & (lift[:, None] > contact.support)
+    planted |= unsupported & (lowest < contact.support_height) & (height < lowest + 0.01)
+    planted = np.stack([_debounce(p, round(contact.min_time / dt)) for p in planted.T], axis=1)
+    return Reference(dt, q, v, a, points, planted)

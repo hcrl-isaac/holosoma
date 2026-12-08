@@ -1,0 +1,35 @@
+[build-system]
+requires = [
+    "scikit-build-core>=0.10",
+    "pybind11>=2.13",
+    "cmeel-eigen==3.4.1",
+    "pin==3.9.0",
+    "cmeel-boost==1.89.0",
+    "cmeel-urdfdom==4.0.1",
+    "cmeel-tinyxml2==10.0.0",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "cafe-mpc"
+version = "0.1.0"
+description = "Cascaded-fidelity MPC that turns kinematic humanoid retargets into dynamically feasible ones."
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+# the extension links Pinocchio's shared library, so its version and its dependencies' versions are pinned
+dependencies = [
+    "numpy>=1.26",
+    "scipy",
+    "mujoco>=3.10",
+    "pin==3.9.0",
+    "cmeel-boost==1.89.0",
+    "cmeel-urdfdom==4.0.1",
+    "cmeel-tinyxml2==10.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+wheel.packages = ["cafe_mpc"]
