@@ -22,6 +22,24 @@ _T1_COMMON = {
     "joint_smooth": 2.0,
 }
 
+
+def _t2_self_collision() -> str:
+    """T2 body pairs kept apart: leg against leg, and each arm against the torso, legs, head and other arm."""
+    legs = ("hip_pitch_link", "hip_roll_link", "hip_yaw_link", "knee_pitch_link", "ankle_roll_link")
+    forearm = ("elbow_yaw_link", "wrist_pitch_link", "wrist_roll_link")
+    arm = ("elbow_pitch_link", *forearm, "thumb_distal_link", "index_distal_link", "pinky_distal_link")
+    pairs = [(f"left_{a}", f"right_{b}") for i, a in enumerate(legs) for j, b in enumerate(legs) if abs(i - j) <= 1]
+    pairs += [("left_hip_pitch_link", "right_hip_yaw_link"), ("left_hip_yaw_link", "right_hip_pitch_link")]
+    pairs += [(f"left_{a}", f"right_{b}") for a in forearm for b in forearm]
+    for side, other in (("left", "right"), ("right", "left")):
+        torso = ["trunk", "waist_yaw_link"]
+        torso += [f"{leg}_{part}" for leg in ("left", "right") for part in ("hip_roll_link", "hip_yaw_link")]
+        torso += ["left_knee_pitch_link", "right_knee_pitch_link"]
+        pairs += [(f"{side}_{a}", b) for a in arm for b in torso]
+        pairs += [(f"{side}_{a}", b) for a in forearm for b in ("head_pitch_link", f"{other}_shoulder_pitch_link")]
+    return ",".join(f"{a}:{b}" for a, b in pairs)
+
+
 PRESETS: dict[str, dict] = {
     # keypoint + joint-angle tracking on top of the mesh, for non-manipulation corpora (AMASS)
     "t1_keypoint": dict(
@@ -50,7 +68,10 @@ PRESETS: dict[str, dict] = {
     # the T1 interaction route on the T2, without the T1's hand-tuned joint regularizers
     "t2_laplacian": dict(
         _T1_COMMON,
-        self_collision="left_ankle_roll_link:right_ankle_roll_link",
+        self_collision=_t2_self_collision(),
+        self_collision_tol=0.005,
+        self_collision_weight=5000.0,
+        self_collision_margin=0.015,
         t1_manual=False,
         keypoint_weight=0.0,
         joint_angle_weight=0.0,
