@@ -19,9 +19,7 @@ if TYPE_CHECKING:
     from cafe_mpc.mpc import MpcCfg
 
 PAD_RADIUS = 0.005
-"""Radius (m) of the spheres that stand for the palm's surface; contacts act at their centers."""
-PAD_SPREAD = (0.025, 0.03)
-"""Half distance (m) between a palm's pads, across and along the hand."""
+"""Depth (m) inside the hand's surface at which its contacts act."""
 
 
 @dataclass(frozen=True)
@@ -49,9 +47,7 @@ class BoxCfg:
 
 def pads(robot: RobotCfg, side: int) -> np.ndarray:
     """Pad centers of one palm in its link, shape (4, 3); side 0 is left."""
-    x, y, z = robot.palm_center
-    grid = [[x + a * PAD_SPREAD[0], y + b * PAD_SPREAD[1], z + PAD_RADIUS] for a in (-1, 1) for b in (-1, 1)]
-    return np.array(grid) * [1, 1 if side == 0 else -1, 1]
+    return (np.array(robot.grip_points) + [0, 0, PAD_RADIUS]) * [1, 1 if side == 0 else -1, 1]
 
 
 class BoxContacts:

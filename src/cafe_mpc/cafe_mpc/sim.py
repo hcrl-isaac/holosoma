@@ -9,7 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from cafe_mpc._core import Plant
-from cafe_mpc.box import PAD_RADIUS, BoxCfg, BoxContacts, pads
+from cafe_mpc.box import BoxCfg, BoxContacts, pads
 from cafe_mpc.robots import RobotCfg
 
 
@@ -19,14 +19,24 @@ def _add_box(spec: mujoco.MjSpec, robot: RobotCfg, box: BoxCfg) -> None:
     body.add_geom(name="box", type=mujoco.mjtGeom.mjGEOM_BOX, size=box.half, mass=box.mass, rgba=[0.8, 0.6, 0.4, 1])
     for side, link in enumerate(robot.palm_links or ()):
         for k, pos in enumerate(pads(robot, side)):
-            spec.body(link).add_geom(
-                name=f"pad_{side}_{k}",
-                type=mujoco.mjtGeom.mjGEOM_SPHERE,
-                size=[PAD_RADIUS, 0, 0],
-                pos=pos,
-                mass=0,
-                group=3,
-            )
+            spec.body(link).add_site(name=f"pad_{side}_{k}", pos=pos)
+
+
+def _skip_neighbors(spec: mujoco.MjSpec) -> None:
+    """Exclude links two joints apart, whose shapes overlap across the small link between them."""
+    model = spec.compile()
+    weld = model.body_weldid
+    for b in {int(w) for w in weld[1:]}:
+        parent = weld[model.body_parentid[b]]
+        grand = weld[model.body_parentid[parent]]
+        if parent and grand:
+            for one in np.flatnonzero(weld == b):
+                for two in np.flatnonzero(weld == grand):
+                    spec.add_exclude(bodyname1=model.body(one).name, bodyname2=model.body(two).name)
+
+
+FLOOR, BOX, ROBOT = 1, 2, 4
+"""Collision bits: what a shape with the bit in its contype touches."""
 
 
 def _free_state(d: mujoco.MjData, q: int, v: int) -> tuple[np.ndarray, np.ndarray]:
@@ -37,9 +47,10 @@ def _free_state(d: mujoco.MjData, q: int, v: int) -> tuple[np.ndarray, np.ndarra
 
 
 class MujocoPlant:
-    """The robot on a floor, in Pinocchio's state convention. Soles touch at their spheres; bodies ignore each other.
+    """The robot on a floor, in Pinocchio's state convention.
 
-    A box is held by four pads per palm; every link but the hands and feet collides with it.
+    Every link touches the floor, the box and the others. Soles meet the floor at
+    their corner spheres, where the solver's model has its contacts.
     """
 
     def __init__(
@@ -48,33 +59,32 @@ class MujocoPlant:
         spec = mujoco.MjSpec.from_file(str(robot.xml))
         if box:
             _add_box(spec, robot, box)
+        _skip_neighbors(spec)
         model = spec.compile()
         soles = [model.geom(f).id for edge in robot.sole_frames() for f in edge]
-        ground = model.geom("ground").id
+        ground = self._ground = model.geom("ground").id
         feet = {model.body_weldid[model.geom_bodyid[g]] for g in soles}
+        solid = model.geom_contype > 0
         for g in range(model.ngeom):
             on_foot = model.body_weldid[model.geom_bodyid[g]] in feet
-            solid = model.geom_contype[g] > 0 and (g in soles or not on_foot)
-            model.geom_contype[g], model.geom_conaffinity[g] = int(solid), 0
+            floor = FLOOR if g in soles or not on_foot else 0
+            model.geom_contype[g] = (floor | BOX | ROBOT) if solid[g] else 0
+            model.geom_conaffinity[g] = ROBOT if solid[g] else 0
             model.geom_condim[g], model.geom_friction[g, 0] = 3, friction
             # MuJoCo's default floor lets a landing sink centimeters
             model.geom_solref[g], model.geom_solimp[g, :3] = (0.005, 1.0), (0.95, 0.99, 0.001)
-        for g in soles:
-            model.geom_contype[g] = 1
-        model.geom_contype[ground], model.geom_conaffinity[ground] = 0, 1
-        self._box = None
+        model.geom_contype[ground], model.geom_conaffinity[ground] = 0, FLOOR
+        self._box, self._hand = None, {}
         if box and robot.palm_links:
-            hands = {model.body_weldid[model.body(b).id] for b in robot.palm_links}
-            for g in range(model.ngeom):
-                body = model.body_weldid[model.geom_bodyid[g]]
-                if model.geom_contype[g] and body not in hands | feet:
-                    model.geom_contype[g] |= 2
-            body, g = model.body("box"), model.geom("box").id
-            model.geom_contype[g], model.geom_conaffinity[g] = 1, 2
+            g = model.geom("box").id
+            model.geom_contype[g], model.geom_conaffinity[g] = FLOOR, BOX
             model.geom_friction[g, 0], model.geom_priority[g] = box.friction, 1
-            for side in range(2):
-                for k in range(4):
-                    model.geom_contype[model.geom(f"pad_{side}_{k}").id] = 2
+            for side, link in enumerate(robot.palm_links):
+                hand = model.body_weldid[model.body(link).id]
+                for h in np.flatnonzero(model.body_weldid[model.geom_bodyid] == hand):
+                    self._hand[int(h)] = len(soles) + 4 * side
+            self._grip = np.array([[model.site(f"pad_{s}_{k}").id for k in range(4)] for s in range(2)]).ravel()
+            self._box_geom = g
             self._box = (int(model.joint("box").qposadr[0]), int(model.joint("box").dofadr[0]))
         model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_ACTUATION  # the T1 file holds its joints with servos
         model.opt.timestep = timestep
@@ -92,8 +102,7 @@ class MujocoPlant:
         model.jnt_solref[ids], model.jnt_solimp[ids, :3] = (0.005, 1.0), (0.95, 0.99, 0.001)
         model.jnt_range[ids] = np.stack([plant.lower, plant.upper], axis=1)
         self.model, self.data, self.limit = model, mujoco.MjData(model), plant.effort_limit
-        points = soles + ([model.geom(f"pad_{s}_{k}").id for s in range(2) for k in range(4)] if box else [])
-        self._point = {g: i for i, g in enumerate(points)}
+        self._sole = {g: i for i, g in enumerate(soles)}
         self._n_force = len(soles) + (BoxContacts.count if box else 0)
 
     def reset(self, q: np.ndarray, v: np.ndarray) -> None:
@@ -118,6 +127,17 @@ class MujocoPlant:
             out = [q, d.qpos[self._q], box_q, v, d.qvel[self._v], box_v]
         return np.concatenate(out)
 
+    def _index(self, geom: int, other: int, pos: np.ndarray) -> int | None:
+        """The contact point that a contact at ``pos`` on ``geom`` is reported at."""
+        if geom in self._sole and other == self._ground:
+            return self._sole[geom]
+        if self._box and other == self._box_geom and geom in self._hand:
+            first = self._hand[geom]
+            k = first - len(self._sole)
+            near = self.data.site_xpos[self._grip[k : k + 4]] - pos
+            return first + int(np.argmin((near**2).sum(1)))
+        return None
+
     def step(self, dt: float, control: Callable[[float, np.ndarray], np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         """Advance one MPC step.
 
@@ -127,6 +147,7 @@ class MujocoPlant:
 
         Returns:
             Mean applied torque and mean world force on each sole corner, then on each palm pad; box corners read zero.
+            The box's force anywhere on a hand counts toward that hand's nearest pad.
         """
         n = round(dt / self.model.opt.timestep)
         torque, force = np.zeros(len(self._v)), np.zeros((self._n_force, 3))
@@ -138,8 +159,9 @@ class MujocoPlant:
             torque += u / n
             for i in range(self.data.ncon):
                 con = self.data.contact[i]
-                for geom, sign in ((con.geom2, 1.0), (con.geom1, -1.0)):
-                    if geom in self._point:
+                for geom, other, sign in ((con.geom2, con.geom1, 1.0), (con.geom1, con.geom2, -1.0)):
+                    point = self._index(geom, other, con.pos)
+                    if point is not None:
                         mujoco.mj_contactForce(self.model, self.data, i, wrench)
-                        force[self._point[geom]] += sign * con.frame.reshape(3, 3).T @ wrench[:3] / n
+                        force[point] += sign * con.frame.reshape(3, 3).T @ wrench[:3] / n
         return torque, force

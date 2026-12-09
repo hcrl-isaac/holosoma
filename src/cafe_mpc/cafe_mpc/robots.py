@@ -29,8 +29,9 @@ class RobotCfg:
     """Torque limits (N m) that replace the URDF's."""
     palm_links: tuple[str, str] | None = None
     """Left and right links that carry the palms, for robots that hold boxes between them."""
-    palm_center: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    """Middle of the left palm's surface in its link, the surface facing -z; the right one mirrors y."""
+    grip_points: tuple[tuple[float, float, float], ...] = ()
+    """Four points of the left hand that rest on a flat face, in its palm link with the face toward -z; the right
+    hand mirrors y."""
     heel: tuple[int, int] = (1, 2)
     toe: tuple[int, int] = (3, 4)
 
@@ -81,7 +82,13 @@ ROBOTS: dict[str, RobotCfg] = {
         xml=MODELS / "t2/t2_31dof.xml",
         palms=("left_palm_link", "right_palm_link"),
         palm_links=("left_wrist_roll_link", "right_wrist_roll_link"),
-        palm_center=(0.0, 0.117, -0.0203),
+        # heel of the palm, then the tips of the thumb, index and pinky
+        grip_points=(
+            (0.001, 0.0704, -0.0201),
+            (0.0935, 0.1073, -0.0195),
+            (0.0335, 0.2088, -0.0234),
+            (-0.033, 0.2013, -0.0213),
+        ),
         armature={
             ".*head.*": 0.007209,
             ".*_shoulder_pitch_joint": 0.017,
