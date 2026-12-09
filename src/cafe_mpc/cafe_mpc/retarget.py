@@ -16,7 +16,7 @@ from cafe_mpc.audit import audit
 from cafe_mpc.box import BoxCfg, BoxContacts, attach_box
 from cafe_mpc.mpc import CafeMpc, MpcCfg, Rollout
 from cafe_mpc.plan import PlanCfg, plan_clip
-from cafe_mpc.reference import Reference, load_object, load_qpos, make_reference
+from cafe_mpc.reference import Reference, load_hands, load_object, load_qpos, make_reference
 from cafe_mpc.robots import ROBOTS, make_plant, pin_model
 from cafe_mpc.sim import MujocoPlant
 
@@ -31,6 +31,7 @@ def retarget(
     simulate: bool = True,
     box: BoxCfg | None = None,
     plan: PlanCfg | None = None,
+    grasp_from: str = "robot",
 ) -> tuple[Reference, Rollout, dict]:
     """Run the MPC over a window of a clip.
 
@@ -43,6 +44,8 @@ def retarget(
         friction: Sole friction coefficient.
         box: The box the clip carries, if it has one.
         plan: Solve the whole clip with this first, and have the MPC track the result.
+        grasp_from: ``robot`` reads which box face each palm holds and when from the retarget's palms, ``source``
+            from the source hands it keeps.
         simulate: Control MuJoCo, so the result is a simulated motion, not the solver's own model.
 
     Returns:
@@ -63,7 +66,8 @@ def retarget(
     contacts = None
     if box and pose is not None:
         model = pin_model(rc)
-        ref = attach_box(ref, model, pose[window], fps, rc, box)
+        hands = load_hands(clip)[window] if grasp_from == "source" else None
+        ref = attach_box(ref, model, pose[window], fps, rc, box, hands)
         assert ref.box is not None
         contacts = BoxContacts(
             rc, plant, box, ref.box, cfg.friction_margin * cfg.palm_friction_margin, cfg.palm_barrier
@@ -94,6 +98,7 @@ def main() -> None:
     ap.add_argument("--box-mass", type=float, default=1.25)
     ap.add_argument("--model-only", action="store_true", help="run the plans through the solver's model, not MuJoCo")
     ap.add_argument("--plan", action="store_true", help="solve the whole clip first and track that")
+    ap.add_argument("--grasp-from", choices=("robot", "source"), default="robot", help="what times the grasps")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="MpcCfg fields, as JSON values")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
@@ -109,6 +114,7 @@ def main() -> None:
         not args.model_only,
         box,
         PlanCfg() if args.plan else None,
+        args.grasp_from,
     )
     print(json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in metrics.items()}, indent=1))
     if args.out:

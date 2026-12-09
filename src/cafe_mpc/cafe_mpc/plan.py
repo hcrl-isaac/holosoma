@@ -25,6 +25,9 @@ class PlanCfg:
     )
     """``MpcCfg.friction_barrier`` and ``min_force`` of each pass, softest first."""
     iters: int = 80
+    from_rest: bool = True
+    """Start the plan at rest, as a clip that begins standing does; a window cut mid-motion starts at the reference's
+    velocity instead."""
 
 
 @dataclass
@@ -75,7 +78,7 @@ def plan_clip(
         if not xs:
             first = [mpc.guess(i) for i in range(n)]
             xs, us = [g[0] for g in first], [g[1] for g in first[:-1]]
-            xs[0] = np.r_[ref.q[0], np.zeros(plant.nv)]
+            xs[0] = np.r_[ref.q[0], np.zeros(plant.nv) if plan.from_rest else ref.v[0]]
         options = mpc.solver.options
         options.max_iters = plan.iters
         mpc.solver.options = options

@@ -29,6 +29,8 @@ class RobotCfg:
     armature: dict[str, float]
     joint_weight: dict[str, float]
     """Pose tracking weight per joint; unmatched joints take 1."""
+    wrist_joints: str = ""
+    """Regex over the wrist joints that bend the hand, pulled toward straight while the hands hold nothing."""
     effort: dict[str, float] = field(default_factory=dict)
     """Torque limits (N m) that replace the URDF's."""
     palm_links: tuple[str, str] | None = None
@@ -143,6 +145,7 @@ ROBOTS: dict[str, RobotCfg] = {
             ".*_ankle_roll_joint": 0.01334,
         },
         joint_weight={".*_ankle_.*": 0.2, "waist_.*": 2.0},
+        wrist_joints=r".*_wrist_(pitch|yaw)_joint",
         self_parts={
             "hand": r"{s}_(wrist_.*|.*_(metacarpal|proximal|distal))_link",
             "elbow": r"{s}_elbow_.*_link",
@@ -165,6 +168,7 @@ ROBOTS: dict[str, RobotCfg] = {
             ("shin", "shin"),
             ("foot", "foot"),
             ("thigh", "chest"),
+            ("thigh", "thigh"),
         ),
         self_cross_pairs=(("foot", "shin"),),
         self_radius={"foot": 0.025},

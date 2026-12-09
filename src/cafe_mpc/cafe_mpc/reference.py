@@ -52,7 +52,8 @@ class BoxTrack:
     faces: tuple[tuple[int, int], tuple[int, int]]
     """Axis and sign of the face each palm holds."""
     grip: np.ndarray
-    """Where each pad sits on its face, in the box's frame, shape (2, 4, 3)."""
+    """Where each pad sits on its face, in the box's frame, per step: where it lands as the current or next grasp
+    starts, shape (T, 2, 4, 3)."""
 
 
 @dataclass
@@ -104,6 +105,18 @@ def load_object(path: Path, n_joints: int) -> np.ndarray:
     if pose.shape[1] != 7:
         raise ValueError(f"{path} has no object")
     return pose[:, [0, 1, 2, 4, 5, 6, 3]]
+
+
+# SMPL-H joint indices of each hand's index, middle, pinky and ring knuckles, left first: nearest the pads' center
+SOURCE_PALMS = ((18, 21, 24, 27), (37, 40, 43, 46))
+
+
+def load_hands(path: Path) -> np.ndarray:
+    """Source hand centers (mean knuckle), shape (T, 2, 3), from the scaled SMPL-H joints a holosoma ``.npz`` keeps."""
+    joints = np.load(path, allow_pickle=False)["human_joints"]
+    if joints.shape[1] != 52:
+        raise ValueError(f"{path} has {joints.shape[1]} source joints, not the 52 of SMPL-H with hands")
+    return np.stack([joints[:, list(idx)].mean(1) for idx in SOURCE_PALMS], axis=1)
 
 
 def _debounce(flag: np.ndarray, length: int) -> np.ndarray:

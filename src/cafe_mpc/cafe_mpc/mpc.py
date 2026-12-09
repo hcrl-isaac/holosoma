@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -78,6 +79,9 @@ class MpcCfg:
     """Mean pad distance (m) at which a palm may grasp; a tilted palm flattens as it closes."""
     palm_near: int = 40
     """Steps around a grasp during which an open palm must stay outside its box face."""
+    wrist_rest: float = 0.3
+    """Fraction of the way the wrist targets move toward straight while the hands hold nothing; reached
+    ``palm_near`` steps after a grasp window ends."""
 
     com: float = 200.0
     momentum: float = 10.0
@@ -179,6 +183,25 @@ class CafeMpc:
             u -= jac[:, 6:].T @ force
         return np.clip(u, -0.8 * self.plant.effort_limit, 0.8 * self.plant.effort_limit)
 
+    def _rest_wrists(self, ref: Reference) -> np.ndarray:
+        """Pose targets with the wrists blended toward straight away from any grasp.
+
+        Returns:
+            The targets, shape like ``ref.q``.
+        """
+        q, near = ref.q.copy(), self.cfg.palm_near
+        wrists = [i for i, n in enumerate(self.plant.joint_names) if re.fullmatch(self.robot.wrist_joints, n)]
+        if not wrists or self.cfg.wrist_rest <= 0:
+            return q
+        free = np.ones(len(ref))
+        if ref.box is not None and ref.box.held.any():
+            held = np.flatnonzero(ref.box.held)
+            gap = np.abs(np.arange(len(ref))[:, None] - held[None]).min(1)
+            free = np.clip((gap - near) / near, 0.0, 1.0)
+        cols = 7 + np.array(wrists)
+        q[:, cols] *= 1.0 - self.cfg.wrist_rest * free[:, None]
+        return q
+
     def prepare(self, ref: Reference, sole_frames: list[str]) -> None:
         """Build every stage of a clip."""
         self._sole_ids = [self.model.getFrameId(f) for f in sole_frames]
@@ -188,6 +211,7 @@ class CafeMpc:
         n = len(ref)
         self.u_guess = np.array([self._torque_guess(ref, i) for i in range(n)])
         self.c_ref = np.array([self.plant.centroidal(ref.q[i], ref.v[i]) for i in range(n)])
+        self.q_ref = self._rest_wrists(ref)
         self.whole = [self._whole_body_stage(i) for i in range(n)]
         # past the clip's end the robot holds its last pose
         self.hold = self._whole_body_stage(n - 1, (ref.planted[-1], ref.planted[-1]), hold=True)
@@ -215,7 +239,7 @@ class CafeMpc:
         if self.box and ref.box:
             active, closing, opened = self.box.schedule(track or ref.box, i, cfg.palm_near, hold)
             s.active, s.closing, s.open = s.active + active, s.closing + closing, s.open + opened
-        s.q_ref, s.v_ref, s.u_ref = ref.q[i], ref.v[i], np.zeros(self.plant.nu)
+        s.q_ref, s.v_ref, s.u_ref = self.q_ref[i], ref.v[i], np.zeros(self.plant.nu)
         s.point_ref = ref.points[i].T
         s.point_weight = np.r_[np.where(np.repeat(planted, 2), cfg.planted_sole, cfg.sole), np.full(2, cfg.palm)]
         return s
@@ -264,7 +288,7 @@ class CafeMpc:
         if self.box and self.ref.box:
             track, late = self.box.measured(self.model, self.data, self.ref.box, i, x, self.cfg)
             holding = track.held[max(i - 1, 0) : i + 1].all()
-            self.box.place(self.plant, self.model, self.data, x if holding else None)
+            self.box.place(self.plant, self.model, self.data, x if holding else None, i)
             for k, j in enumerate(ahead):
                 if j in late:
                     stages[k] = self._whole_body_stage(j, track=track)
