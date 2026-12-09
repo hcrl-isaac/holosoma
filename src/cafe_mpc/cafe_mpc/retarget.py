@@ -16,6 +16,7 @@ import pinocchio as pin
 from cafe_mpc.audit import audit
 from cafe_mpc.box import BoxCfg, BoxContacts, attach_box
 from cafe_mpc.mpc import CafeMpc, MpcCfg, Rollout
+from cafe_mpc.plan import PlanCfg, plan_clip
 from cafe_mpc.reference import Reference, load_object, load_qpos, make_reference
 from cafe_mpc.robots import ROBOTS, make_plant
 from cafe_mpc.sim import MujocoPlant
@@ -30,6 +31,7 @@ def retarget(
     friction: float = 0.7,
     simulate: bool = True,
     box: BoxCfg | None = None,
+    plan: PlanCfg | None = None,
 ) -> tuple[Reference, Rollout, dict]:
     """Run the MPC over a window of a clip.
 
@@ -41,6 +43,7 @@ def retarget(
         cfg: MPC settings.
         friction: Sole friction coefficient.
         box: The box the clip carries, if it has one.
+        plan: Solve the whole clip with this first, and have the MPC track the result.
         simulate: Control MuJoCo, so the result is a simulated motion, not the solver's own model.
 
     Returns:
@@ -67,7 +70,9 @@ def retarget(
             rc, plant, box, ref.box, cfg.friction_margin * cfg.palm_friction_margin, cfg.palm_barrier
         )
     sim = MujocoPlant(rc, plant, friction, box) if simulate else None
-    roll = CafeMpc(rc, plant, edges, cfg, contacts).run(ref, [f for e in rc.sole_frames() for f in e], steps, sim=sim)
+    target = plan_clip(rc, plant, edges, ref, cfg, contacts, plan).ref if plan else ref
+    soles = [f for e in rc.sole_frames() for f in e]
+    roll = CafeMpc(rc, plant, edges, cfg, contacts).run(target, soles, steps, sim=sim)
     return ref, roll, audit(rc, plant, ref, roll, friction, box)
 
 
@@ -89,13 +94,22 @@ def main() -> None:
     ap.add_argument("--box", type=float, nargs=3, metavar=("X", "Y", "Z"), help="size (m) of the box the clip carries")
     ap.add_argument("--box-mass", type=float, default=1.25)
     ap.add_argument("--model-only", action="store_true", help="run the plans through the solver's model, not MuJoCo")
+    ap.add_argument("--plan", action="store_true", help="solve the whole clip first and track that")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="MpcCfg fields, as JSON values")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
     cfg = dataclasses.replace(MpcCfg(), **{k: json.loads(v) for k, v in (s.split("=", 1) for s in args.set)})
     box = BoxCfg(tuple(args.box), args.box_mass) if args.box else None
     ref, roll, metrics = retarget(
-        args.robot, args.clip, args.start, args.seconds, cfg, args.friction, not args.model_only, box
+        args.robot,
+        args.clip,
+        args.start,
+        args.seconds,
+        cfg,
+        args.friction,
+        not args.model_only,
+        box,
+        PlanCfg() if args.plan else None,
     )
     print(json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in metrics.items()}, indent=1))
     if args.out:

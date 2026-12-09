@@ -35,11 +35,13 @@ struct Weights {
   Vec q, v, u; // tangent of q, v, and torque as a fraction of its limit
   Vec3 point = Vec3::Zero();
   double landing = 0.0; // height of a point as it closes
+  double touch = 0.0;   // speed of a point just before it closes
   double grasp = 0.0;   // distance from its spot on a moving body as it closes
   Vec centroidal = Vec::Zero(
       9); // com [m], linear [m/s] and angular [m^2/s] momentum per unit mass
   double centroidal_force = 0.0; // force as a fraction of body weight
   Barrier torque, joint, joint_vel, friction, clearance, centroidal_friction;
+  Barrier palm_clearance; // clearance for contacts between two bodies
   double min_force = 0.0; // per closed contact, as a fraction of body weight
 };
 

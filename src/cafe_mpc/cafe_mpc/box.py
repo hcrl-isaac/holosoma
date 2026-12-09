@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pinocchio as pin
@@ -13,6 +14,9 @@ from scipy.spatial.transform import Rotation, RotationSpline
 from cafe_mpc._core import Plant
 from cafe_mpc.reference import BoxTrack, Reference
 from cafe_mpc.robots import RobotCfg
+
+if TYPE_CHECKING:
+    from cafe_mpc.mpc import MpcCfg
 
 PAD_RADIUS = 0.005
 """Radius (m) of the spheres that stand for the palm's surface; contacts act at their centers."""
@@ -60,6 +64,7 @@ class BoxContacts:
     ):
         assert robot.palm_links is not None
         self.robot, self.box, self.track = robot, box, track
+        self._closes: dict[tuple[str, int], int] = {}
         mu, weight = box.friction * friction_margin, 9.81 * box.mass
         self.palm: list[int] = []
         for side, (axis, sign) in enumerate(track.faces):
@@ -82,6 +87,10 @@ class BoxContacts:
         out[axis] = sign * (self.box.half[axis] + PAD_RADIUS)
         return out
 
+    def reset(self) -> None:
+        """Forget the contact times chosen in an earlier run."""
+        self._closes.clear()
+
     def place(self, plant: Plant, model: pin.Model, data: pin.Data, x: np.ndarray | None) -> None:
         """Put the palm contacts where the pads are on the box in state ``x``, or at the reference's grip."""
         # a contact held to a spot the pad is not at would drag it along the face as the box turns
@@ -97,6 +106,61 @@ class BoxContacts:
         for side in range(2):
             for k in range(4):
                 plant.move_contact(self.palm[4 * side + k], self._surface(side, spots[side, k]))
+
+    def _gaps(self, model: pin.Model, data: pin.Data, x: np.ndarray) -> tuple[float, np.ndarray]:
+        """The farther palm's mean pad distance from its face, and each corner's height (m)."""
+        pose = x[model.nq : model.nq + 7]
+        rot = Rotation.from_quat(pose[3:])
+        pin.framesForwardKinematics(model, data, x[: model.nq])
+        far = 0.0
+        for s, (axis, sign) in enumerate(self.track.faces):
+            link = data.oMf[model.getFrameId(self.robot.palm_links[s])]  # type: ignore[index]
+            local = rot.inv().apply(np.array([link.act(p) for p in pads(self.robot, s)]) - pose[:3])
+            far = max(far, float((sign * local[:, axis]).mean() - self.box.half[axis] - PAD_RADIUS))
+        return far, rot.apply(self.box.corners())[:, 2] + pose[2]
+
+    def measured(
+        self, model: pin.Model, data: pin.Data, track: BoxTrack, i: int, x: np.ndarray, cfg: MpcCfg
+    ) -> tuple[BoxTrack, range]:
+        """The schedule at step ``i`` with grasps and put-downs no sooner than the gaps left allow.
+
+        Returns:
+            The schedule, and the steps at which it differs.
+        """
+        n, none = len(track.held), range(0)
+        window = range(max(i - cfg.touch_delay, 1), min(i + cfg.whole_body_steps, n - 1) + 1)
+        grasp = [j for j in window if track.held[j] and not track.held[j - 1]]
+        down = [j for j in window if track.resting[j].any() and not track.resting[j - 1].any()]
+        if not grasp and not down:
+            return track, none
+        far, height = self._gaps(model, data, x)
+        held, resting, changed = track.held.copy(), track.resting.copy(), []
+
+        def late(kind: str, j: int, gap: float, close: float) -> int:
+            k = self._closes.get((kind, j), j)
+            # a time chosen earlier stands while it can be met, or each replan would put the contact off again
+            if gap > close and gap > 2 * cfg.touch_speed * cfg.dt * (k - i):
+                k = max(k, i + int(np.ceil(gap / cfg.touch_speed / cfg.dt)))
+            self._closes[kind, j] = k = min(k, j + cfg.touch_delay, n - 1)
+            return k
+
+        for j in grasp:
+            k = late("grasp", j, far, cfg.palm_close)
+            if k > j:
+                held[j:k] = False
+                # a box nobody holds yet stays on the floor
+                resting[j:k] |= track.resting[j - 1]
+                changed += [j, k]
+        for j in down:
+            k = late("down", j, float(height[track.resting[j]].max()), 0.002)
+            if k > j:
+                resting[j:k] = False
+                held[j:k] |= track.held[j - 1]
+                changed += [j, k]
+        if not changed:
+            return track, none
+        near = cfg.palm_near + 1
+        return replace(track, held=held, resting=resting), range(min(changed) - near, max(changed) + near + 1)
 
     def schedule(self, track: BoxTrack, i: int, near: int, hold: bool) -> tuple[list[int], list[int], list[int]]:
         """Contact ids that are active, closing and open at step ``i``; with ``hold`` nothing closes."""
@@ -157,7 +221,7 @@ def attach_box(
     box: BoxCfg,
     lift: float = 0.005,
     reach: float = 0.01,
-    ease: float = 0.1,
+    ease: float = 0.4,
     smooth: float = 1.0,
 ) -> Reference:
     """Append a box to a reference and read when the palms hold it and when it rests on the floor.
@@ -171,7 +235,7 @@ def attach_box(
         box: The box.
         lift: Height (m) of the lowest corner below which the box rests.
         reach: Distance (m) of a palm's surface from its face below which it holds.
-        ease: Time (s) over which a resting box's leveled pose blends into the carried one.
+        ease: Time (s) over which the correction that levels a resting box fades in and out.
         smooth: Standard deviation (frames) of the smoothing applied before differentiating.
 
     Returns:
@@ -196,13 +260,16 @@ def attach_box(
     resting = np.zeros((n, 8), dtype=bool)
     for a, b in _runs(low):
         level = _flat(pose_out[a if a > 0 and b == n else b - 1 if a == 0 else (a + b) // 2].copy(), box)
-        offset_pos, level_rot = level[:3], Rotation.from_quat(level[3:])
-        for i in range(max(a - blend, 0), min(b + blend, n)):
-            away = max(a - i, i - b + 1, 0) / (blend + 1)
-            w = 0.5 + 0.5 * np.cos(np.pi * away)
-            here = Rotation.from_quat(pose_out[i, 3:])
-            pose_out[i, :3] += w * (offset_pos - pose_out[i, :3])
-            pose_out[i, 3:] = (Rotation.from_rotvec(w * (level_rot * here.inv()).as_rotvec()) * here).as_quat()
+        level_rot = Rotation.from_quat(level[3:])
+        # only the correction at touchdown fades, so the box keeps its own speed on the way down
+        for edge, steps in ((a, range(max(a - blend, 0), a)), (b - 1, range(b, min(b + blend, n)))):
+            shift = level[:3] - pose_out[edge, :3]
+            turn = (level_rot * Rotation.from_quat(pose_out[edge, 3:]).inv()).as_rotvec()
+            for i in steps:
+                w = 0.5 + 0.5 * np.cos(np.pi * abs(i - edge) / (blend + 1))
+                pose_out[i, :3] += w * shift
+                pose_out[i, 3:] = (Rotation.from_rotvec(w * turn) * Rotation.from_quat(pose_out[i, 3:])).as_quat()
+        pose_out[a:b] = level
         world = level_rot.apply(box.corners())
         resting[a:b] = world[:, 2] < 0
 

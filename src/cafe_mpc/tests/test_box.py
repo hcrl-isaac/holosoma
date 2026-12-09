@@ -11,6 +11,7 @@ import pytest
 
 from cafe_mpc.box import PAD_RADIUS, BoxCfg, pads
 from cafe_mpc.mpc import MpcCfg
+from cafe_mpc.plan import PlanCfg
 from cafe_mpc.retarget import retarget
 from cafe_mpc.robots import ROBOTS, make_plant
 
@@ -87,11 +88,11 @@ def carry_clip(path: Path, seconds: float = 3.0) -> None:
     np.savez(path, qpos=qpos, fps=FPS)
 
 
-@pytest.mark.parametrize("simulate", [False, True])
-def test_carry(tmp_path, simulate):
+@pytest.mark.parametrize(("simulate", "plan"), [(False, None), (True, None), (True, PlanCfg())])
+def test_carry(tmp_path, simulate, plan):
     clip = tmp_path / "carry.npz"
     carry_clip(clip)
-    _, _, m = retarget("t2", clip, 0, 0, MpcCfg(threads=4), simulate=simulate, box=BOX)
+    _, _, m = retarget("t2", clip, 0, 0, MpcCfg(threads=4), simulate=simulate, box=BOX, plan=plan)
     print({k: round(v, 3) if isinstance(v, float) else v for k, v in m.items()})
     assert m["diverged_at_s"] is None
     assert m["box_pos_err_max_cm"] < 5

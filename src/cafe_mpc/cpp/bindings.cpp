@@ -141,6 +141,7 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("point", &Weights::point)
       .def_readwrite("landing", &Weights::landing)
       .def_readwrite("grasp", &Weights::grasp)
+      .def_readwrite("touch", &Weights::touch)
       .def_readwrite("centroidal", &Weights::centroidal)
       .def_readwrite("centroidal_force", &Weights::centroidal_force)
       .def_readwrite("torque", &Weights::torque)
@@ -148,6 +149,7 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("joint_vel", &Weights::joint_vel)
       .def_readwrite("friction", &Weights::friction)
       .def_readwrite("clearance", &Weights::clearance)
+      .def_readwrite("palm_clearance", &Weights::palm_clearance)
       .def_readwrite("centroidal_friction", &Weights::centroidal_friction)
       .def_readwrite("min_force", &Weights::min_force);
 

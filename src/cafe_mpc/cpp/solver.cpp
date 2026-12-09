@@ -9,6 +9,7 @@
 #include <pinocchio/algorithm/center-of-mass.hpp>
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
+#include <pinocchio/algorithm/kinematics-derivatives.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 
 namespace pin = pinocchio;
@@ -177,6 +178,37 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
 
     // contacts that close as the next stage starts stop dead, with everything
     // already closed still held
+    if (!next->closing.empty() && weights.touch > 0) {
+      auto &d = w.data;
+      pin::computeForwardKinematicsDerivatives(m, d, qnext, vnext,
+                                               Vec::Zero(nv));
+      Mat vq(3, nv), vv(3, nv), J(3, 2 * nv);
+      for (int id : next->closing) {
+        const Contact &c = p.contacts[id];
+        Vec3 r = Vec3::Zero();
+        J.setZero();
+        auto add = [&](pin::JointIndex j, const Vec3 &point, double sign) {
+          vq.setZero(), vv.setZero();
+          pin::getPointVelocityDerivatives(m, d, j,
+                                           pin::SE3(Mat3::Identity(), point),
+                                           pin::LOCAL_WORLD_ALIGNED, vq, vv);
+          r += sign * (vv * vnext);
+          J.leftCols(nv) += sign * vq, J.rightCols(nv) += sign * vv;
+        };
+        add(c.joint1, c.point1, 1.0);
+        if (c.joint2)
+          add(c.joint2, c.point2, -1.0);
+        n.cost += 0.5 * weights.touch * r.squaredNorm();
+        if (!diff)
+          continue;
+        const Mat rx = J * n.Fx, ru = J * n.Fu;
+        n.lx.noalias() += weights.touch * rx.transpose() * r;
+        n.lu.noalias() += weights.touch * ru.transpose() * r;
+        n.lxx.noalias() += weights.touch * rx.transpose() * rx;
+        n.lux.noalias() += weights.touch * ru.transpose() * rx;
+        n.luu.noalias() += weights.touch * ru.transpose() * ru;
+      }
+    }
     if (!next->closing.empty()) {
       Vec vplus;
       Mat Iq, Iv;
@@ -304,9 +336,13 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
     n.lxx.topLeftCorner(nv, nv).noalias() +=
         weights.grasp * J1.transpose() * J1;
   }
-  if (weights.clearance.eps > 0) {
+  if (weights.clearance.eps > 0 || weights.palm_clearance.eps > 0) {
     for (int id : s.open) {
-      const auto b = relaxed_barrier(height(id, diff, g), weights.clearance);
+      const Barrier &soft =
+          p.contacts[id].joint2 ? weights.palm_clearance : weights.clearance;
+      if (soft.eps <= 0)
+        continue;
+      const auto b = relaxed_barrier(height(id, diff, g), soft);
       n.cost += dt * b.b;
       if (!diff)
         continue;
