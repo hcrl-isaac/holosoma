@@ -784,7 +784,8 @@ class InteractionMeshRetargeter:
                     init_t=i == 0,
                     n_iter=50 if i == 0 else 10,
                     frame_idx=i,
-                    q_t_last2=retargeted_motions[-2] if len(retargeted_motions) >= 2 else None,
+                    # the first entry is the initial guess, not a frame: the step from it is no velocity
+                    q_t_last2=retargeted_motions[-2] if len(retargeted_motions) >= 3 else None,
                     human_src_pts=human_mapped_joints_in_object,
                 )
                 # frame 0 solves without the terms that need a previous frame or a hold: repeat it with them on until
