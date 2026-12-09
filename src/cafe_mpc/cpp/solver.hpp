@@ -41,8 +41,10 @@ struct Weights {
       9); // com [m], linear [m/s] and angular [m^2/s] momentum per unit mass
   double centroidal_force = 0.0; // force as a fraction of body weight
   Barrier torque, joint, joint_vel, friction, clearance, centroidal_friction;
-  Barrier palm_clearance; // clearance for contacts between two bodies
-  double min_force = 0.0; // per closed contact, as a fraction of body weight
+  Barrier palm_clearance;    // clearance for contacts between two bodies
+  double min_force = 0.0;    // per closed contact, as a fraction of body weight
+  double self_contact = 0.0; // quadratic, on how far a sphere pair is inside
+  double self_margin = 0.0;  // m, the gap at which it starts
 };
 
 struct Options {

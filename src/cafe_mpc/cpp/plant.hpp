@@ -4,6 +4,7 @@
 
 #include <pinocchio/fwd.hpp>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,14 @@ struct TrackedPoint {
   Vec3 point = Vec3::Zero();
 };
 
+// A sphere fixed on a link, for keeping two links apart.
+struct Sphere {
+  std::string name;
+  pinocchio::JointIndex joint = 0;
+  Vec3 point = Vec3::Zero();
+  double radius = 0;
+};
+
 struct ContactParams {
   double compliance = 1e-4; // acceleration per newton
   double internal = 1.0;    // the same for forces that cancel within one rigid
@@ -63,11 +72,16 @@ public:
   void add_frame(const std::string &name, const std::string &parent,
                  const Vec3 &offset);
   int add_point(const std::string &frame);
+  // A sphere at `offset` in an existing frame; pairs of spheres are kept apart.
+  int add_sphere(const std::string &frame, const Vec3 &offset, double radius);
+  void add_sphere_pair(int a, int b);
 
   pinocchio::Model model;
   ContactParams params;
   std::vector<Contact> contacts;
   std::vector<TrackedPoint> points;
+  std::vector<Sphere> spheres;
+  std::vector<std::array<int, 2>> sphere_pairs;
 
 private:
   int nu_ = 0;

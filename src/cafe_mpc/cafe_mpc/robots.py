@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import mujoco
 import numpy as np
+import pinocchio as pin
+from scipy.spatial import ConvexHull, Delaunay
 
 from cafe_mpc._core import Plant
 
@@ -32,6 +36,19 @@ class RobotCfg:
     grip_points: tuple[tuple[float, float, float], ...] = ()
     """Four points of the left hand that rest on a flat face, in its palm link with the face toward -z; the right
     hand mirrors y."""
+    self_parts: dict[str, str] = field(default_factory=dict)
+    """Body parts the planner keeps apart, as a regex over link names; ``{s}`` stands for left or right."""
+    self_pairs: tuple[tuple[str, str], ...] = ()
+    """Pairs of parts to keep apart; a part paired with itself means its left copy against its right."""
+    self_cross_pairs: tuple[tuple[str, str], ...] = ()
+    """Pairs of parts kept apart only across sides, for parts joined on the same side."""
+    self_radius: dict[str, float] = field(default_factory=dict)
+    """Largest self-contact sphere (m) per part, smaller for thin parts it would stick far out of; default 0.045."""
+    hand_link: str = ""
+    """Link carrying the fist the robot can stand on, with ``{s}`` for left or right; empty for none."""
+    fist_points: tuple[tuple[float, float, float], ...] = ()
+    """Four points just inside the left fist's end face, in its ``hand_link``, taken as two edges of two; the right
+    fist mirrors y."""
     heel: tuple[int, int] = (1, 2)
     toe: tuple[int, int] = (3, 4)
 
@@ -42,6 +59,28 @@ class RobotCfg:
             for side in ("left", "right")
             for edge in (self.heel, self.toe)
         ]
+
+    def fist_frames(self) -> list[list[str]]:
+        """Contact frames of the fists' end faces, two edges per side, left first; empty for robots without."""
+        if not self.fist_points:
+            return []
+        return [[f"{side}_fist_{k}", f"{side}_fist_{k + 1}"] for side in ("left", "right") for k in (0, 2)]
+
+    def contact_frames(self) -> list[list[str]]:
+        """Every edge the planner can stand on: the soles, then the fists."""
+        return self.sole_frames() + self.fist_frames()
+
+
+def pin_model(cfg: RobotCfg) -> pin.Model:
+    """The robot's URDF as a floating-base Pinocchio model, with its fist contact frames added."""
+    model = pin.buildModelFromUrdf(str(cfg.urdf), pin.JointModelFreeFlyer())
+    for side in ("left", "right") if cfg.fist_points else ():
+        parent = model.getFrameId(cfg.hand_link.format(s=side))
+        frame = model.frames[parent]
+        for k, point in enumerate(cfg.fist_points):
+            placement = frame.placement * pin.SE3(np.eye(3), np.array(point) * [1, 1 if side == "left" else -1, 1])
+            model.addFrame(pin.Frame(f"{side}_fist_{k}", frame.parentJoint, parent, placement, pin.FrameType.OP_FRAME))
+    return model
 
 
 def per_joint(names: list[str], table: dict[str, float], default: np.ndarray | float) -> np.ndarray:
@@ -61,6 +100,9 @@ ROBOTS: dict[str, RobotCfg] = {
         urdf=MODELS / "t1/t1_23dof.urdf",
         xml=MODELS / "t1/t1_23dof.xml",
         palms=("left_hand_sphere_link", "right_hand_sphere_link"),
+        hand_link="{s}_hand_link",
+        # 5 mm inside the end face of the fist mesh, which reaches y = 0.246
+        fist_points=((0.015, 0.241, 0.015), (-0.015, 0.241, 0.015), (0.015, 0.241, -0.015), (-0.015, 0.241, -0.015)),
         armature={
             "AAHead_yaw": 0.0483,
             "Head_pitch": 0.0089,
@@ -101,8 +143,124 @@ ROBOTS: dict[str, RobotCfg] = {
             ".*_ankle_roll_joint": 0.01334,
         },
         joint_weight={".*_ankle_.*": 0.2, "waist_.*": 2.0},
+        self_parts={
+            "hand": r"{s}_(wrist_.*|.*_(metacarpal|proximal|distal))_link",
+            "elbow": r"{s}_elbow_.*_link",
+            "head": r"head_.*_link",
+            "trunk": r"trunk|waist_.*_link",
+            "chest": r"trunk",
+            "thigh": r"{s}_hip_.*_link",
+            "shin": r"{s}_knee_.*_link",
+            "foot": r"{s}_ankle_.*_link",
+        },
+        self_pairs=(
+            ("hand", "head"),
+            ("hand", "trunk"),
+            ("hand", "thigh"),
+            ("hand", "shin"),
+            ("hand", "foot"),
+            ("hand", "hand"),
+            ("elbow", "thigh"),
+            ("elbow", "shin"),
+            ("shin", "shin"),
+            ("foot", "foot"),
+            ("thigh", "chest"),
+        ),
+        self_cross_pairs=(("foot", "shin"),),
+        self_radius={"foot": 0.025},
     ),
 }
+
+
+def _solid_points(model: mujoco.MjModel, g: int, step: float) -> np.ndarray:
+    """Grid points inside collision shape ``g`` (a mesh's convex hull), in its body's frame."""
+    kind, size = mujoco.mjtGeom(int(model.geom_type[g])), model.geom_size[g]
+    if kind == mujoco.mjtGeom.mjGEOM_MESH:
+        a = model.mesh_vertadr[model.geom_dataid[g]]
+        hull = model.mesh_vert[a : a + model.mesh_vertnum[model.geom_dataid[g]]].astype(float)
+        lo, hi = hull.min(0), hull.max(0)
+    else:
+        r, h = size[0], size[1]
+        lo = -np.array({mujoco.mjtGeom.mjGEOM_BOX: size, mujoco.mjtGeom.mjGEOM_SPHERE: [r, r, r]}.get(kind, [r, r, h]))
+        lo = lo - (r if kind == mujoco.mjtGeom.mjGEOM_CAPSULE else 0) * np.array([0, 0, 1])
+        hi = -lo
+    axes = [np.linspace(lo[k], hi[k], max(2, int(np.ceil((hi[k] - lo[k]) / step)) + 1)) for k in range(3)]
+    p = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+    if kind == mujoco.mjtGeom.mjGEOM_MESH:
+        p = np.vstack([p[Delaunay(hull).find_simplex(p) >= 0], hull])
+    elif kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+        p = p[np.linalg.norm(p, axis=1) <= size[0] + 1e-9]
+    elif kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+        p = p[np.linalg.norm(p[:, :2], axis=1) <= size[0] + 1e-9]
+    elif kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+        p = p[np.linalg.norm(p - np.clip(p, [0, 0, -size[1]], [0, 0, size[1]]), axis=1) <= size[0] + 1e-9]
+    rot = np.zeros(9)
+    mujoco.mju_quat2Mat(rot, model.geom_quat[g])
+    return p @ rot.reshape(3, 3).T + model.geom_pos[g]
+
+
+def _cover(points: np.ndarray, radius: float) -> list[tuple[np.ndarray, float]]:
+    """Spheres covering ``points``, split along their longest spread until each is at most ``radius``."""
+    center = points.mean(0)
+    r = np.linalg.norm(points - center, axis=1).max()
+    if r <= radius or len(points) < 2:
+        return [(center, float(r))]
+    axis = np.linalg.svd(points - center, full_matrices=False)[2][0]
+    t = (points - center) @ axis
+    cut = np.median(t)
+    if not (t < cut).any() or not (t >= cut).any():
+        return [(center, float(r))]
+    return _cover(points[t < cut], radius) + _cover(points[t >= cut], radius)
+
+
+@functools.lru_cache
+def fit_spheres(xml: Path, radius: float = 0.045, step: float = 0.008) -> dict[str, list[tuple[np.ndarray, float]]]:
+    """Spheres covering every collision shape of every link, in that link's frame.
+
+    Args:
+        xml: The robot's MJCF; collision shapes are its geoms with a nonzero contype.
+        radius: Largest sphere (m); larger shapes are split.
+        step: Grid spacing (m) of the points the spheres must cover.
+
+    Returns:
+        Spheres (center, radius) by link name.
+    """
+    model = mujoco.MjModel.from_xml_path(str(xml))
+    out: dict[str, list[tuple[np.ndarray, float]]] = {}
+    for g in range(model.ngeom):
+        if model.geom_contype[g] and model.geom_bodyid[g]:
+            name = model.body(model.geom_bodyid[g]).name
+            points = _solid_points(model, g, step)
+            hull = ConvexHull(points, qhull_options="QJ").equations
+            # a sphere wholly inside its shape is never the first thing touched
+            out.setdefault(name, []).extend(
+                (c, r) for c, r in _cover(points, radius) if -(hull[:, :3] @ c + hull[:, 3]).max() < r
+            )
+    return out
+
+
+def add_spheres(plant: Plant, cfg: RobotCfg) -> int:
+    """Add spheres covering the robot's self-contact parts, and the pairs to keep apart.
+
+    Returns:
+        The number of sphere pairs.
+    """
+    ids: dict[str, list[tuple[str, int]]] = {}
+    for part, pattern in cfg.self_parts.items():
+        spheres = fit_spheres(cfg.xml, cfg.self_radius.get(part, 0.045))
+        for side in ("left", "right") if "{s}" in pattern else ("",):
+            for link in [n for n in spheres if re.fullmatch(pattern.format(s=side), n)]:
+                ids.setdefault(part, []).extend((side, plant.add_sphere(link, c, r)) for c, r in spheres[link])
+    n = 0
+    pairs = [(a, b, a == b) for a, b in cfg.self_pairs] + [(a, b, True) for a, b in cfg.self_cross_pairs]
+    for a, b, cross in pairs:
+        for side_a, i in ids[a]:
+            for side_b, j in ids[b]:
+                if (side_a == side_b) if cross and a != b else (cross and not (side_a == "left" and side_b == "right")):
+                    continue
+                plant.add_sphere_pair(i, j)
+                n += 1
+    return n
 
 
 def make_plant(
@@ -125,7 +283,13 @@ def make_plant(
     plant.armature = per_joint(names, cfg.armature, 0.0)
     plant.effort_limit = per_joint(names, cfg.effort, plant.effort_limit)
     floor = np.array([0.0, 0.0, SOLE_RADIUS])
-    edges = [[plant.add_contact(f, point2=floor, friction=friction) for f in edge] for edge in cfg.sole_frames()]
-    for frame in [f for edge in cfg.sole_frames() for f in edge] + list(cfg.palms):
+    for side in ("left", "right") if cfg.fist_points else ():
+        for k, point in enumerate(cfg.fist_points):
+            plant.add_frame(
+                f"{side}_fist_{k}", cfg.hand_link.format(s=side), np.array(point) * [1, 1 if side == "left" else -1, 1]
+            )
+    edges = [[plant.add_contact(f, point2=floor, friction=friction) for f in edge] for edge in cfg.contact_frames()]
+    for frame in [f for edge in cfg.contact_frames() for f in edge] + list(cfg.palms):
         plant.add_point(frame)
+    add_spheres(plant, cfg)
     return plant, edges

@@ -13,7 +13,7 @@ from cafe_mpc._core import Plant
 from cafe_mpc.box import BoxCfg, pads
 from cafe_mpc.mpc import Rollout
 from cafe_mpc.reference import Reference
-from cafe_mpc.robots import SOLE_RADIUS, RobotCfg
+from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, pin_model
 
 
 def _cone_rays(friction: float) -> np.ndarray:
@@ -106,10 +106,11 @@ def audit(
     Returns:
         Flat metrics; ``ref_`` ones describe the reference.
     """
-    model = pin.buildModelFromUrdf(str(robot.urdf), pin.JointModelFreeFlyer())
+    model = pin_model(robot)
     model.armature[6:] = plant.armature
     data = model.createData()
-    frames = [model.getFrameId(f) for edge in robot.sole_frames() for f in edge]
+    contacts = [model.getFrameId(f) for edge in robot.contact_frames() for f in edge]
+    frames = contacts[:8]
     palms = [model.getFrameId(f) for f in robot.palms]
     carried = box_audit(robot, model, ref, roll, box) if box else {}
     # the rest looks at the robot alone
@@ -118,7 +119,8 @@ def audit(
     roll = replace(roll, q=roll.q[:, :nq], v=roll.v[:, :nv], force=roll.force[:, :8])
     n = len(roll.u)
     planted = np.repeat(ref.planted[:n], 2, axis=1)
-    res, tau = missing_wrench(model, ref.q[:n], ref.v[:n], ref.a[:n], frames, planted, friction)
+    res, tau = missing_wrench(model, ref.q[:n], ref.v[:n], ref.a[:n], contacts, planted, friction)
+    planted = planted[:, :8]  # the soles, which the plant reports forces for
     limit = plant.effort_limit
 
     soles, hands = np.empty((n, 8, 3)), np.empty((n, 2, 3))
@@ -157,7 +159,7 @@ def audit(
         "base_rot_err_mean_deg": float(np.degrees(np.linalg.norm(base[:, 3:6], axis=1)).mean()),
         "joint_err_mean_deg": float(np.degrees(np.abs(base[:, 6:])).mean()),
         "sole_err_mean_cm": float(100 * np.linalg.norm(soles - ref.points[:n, :8], axis=-1).mean()),
-        "palm_err_mean_cm": float(100 * np.linalg.norm(hands - ref.points[:n, 8:], axis=-1).mean()),
+        "palm_err_mean_cm": float(100 * np.linalg.norm(hands - ref.points[:n, -2:], axis=-1).mean()),
         "plan_gap_p50": pct(roll.gaps, 50),
         "plan_gap_p95": pct(roll.gaps, 95),
         **carried,

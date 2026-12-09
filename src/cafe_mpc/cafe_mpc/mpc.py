@@ -11,7 +11,7 @@ import pinocchio as pin
 from cafe_mpc._core import Barrier, Options, Plant, Result, Solver, Stage, StageKind, Weights
 from cafe_mpc.box import BoxContacts
 from cafe_mpc.reference import BoxTrack, Reference
-from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, per_joint
+from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, per_joint, pin_model
 from cafe_mpc.sim import MujocoPlant
 
 
@@ -92,6 +92,10 @@ class MpcCfg:
     palm_clearance_barrier: tuple[float, float] = (1e-4, 0.001)
     """Far weaker than the soles', which would hold open hands centimeters off the box against ``palm``."""
     tail_friction_barrier: tuple[float, float] = (0.02, 0.01)
+    self_contact: float = 1e3
+    """Quadratic weight on how far two of the robot's self-contact spheres overlap."""
+    self_margin: float = 0.0
+    """Gap (m) between two self-contact spheres at which the cost starts."""
 
 
 @dataclass
@@ -128,6 +132,7 @@ class CafeMpc:
         w.point = np.ones(3)
         w.landing, w.grasp = cfg.landing, cfg.grasp
         w.min_force, w.touch = cfg.min_force, cfg.touch
+        w.self_contact, w.self_margin = cfg.self_contact, cfg.self_margin
         w.centroidal = np.repeat([cfg.com, cfg.momentum, cfg.angular_momentum], 3)
         w.centroidal_force = cfg.tail_force
         w.torque = Barrier(*cfg.torque_barrier)
@@ -146,7 +151,7 @@ class CafeMpc:
         opt = Options()
         opt.threads = cfg.threads
         self.solver = Solver(plant, w, opt)
-        self.model = pin.buildModelFromUrdf(str(robot.urdf), pin.JointModelFreeFlyer())
+        self.model = pin_model(robot)
         self.model.armature[6:] = plant.armature
         self.data = self.model.createData()
         self.n_contacts = sum(map(len, edges)) + (box.count if box else 0)
@@ -228,7 +233,7 @@ class CafeMpc:
             s.kind, s.dt = StageKind.CENTROIDAL, cfg.tail_dt
             s.active = self._active(ref.planted[i])
             s.c_ref = self.c_ref[i] if step == i else self.c_hold
-            s.contact_pos = ref.points[i, :8][np.repeat(ref.planted[i], 2)].T
+            s.contact_pos = ref.points[i, : 2 * len(self.edges)][np.repeat(ref.planted[i], 2)].T
             out.append(s)
         return out
 
@@ -236,7 +241,7 @@ class CafeMpc:
         """The schedule from step ``i`` on, corrected for soles that land late or early; None if none do."""
         cfg, last = self.cfg, len(self.ref) - 1
         pin.framesForwardKinematics(self.model, self.data, x[: self.model.nq])
-        z = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]).reshape(4, 2).min(1) - SOLE_RADIUS
+        z = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]).reshape(-1, 2).min(1) - SOLE_RADIUS
         ahead = np.minimum(np.arange(i, i + cfg.whole_body_steps + 1), last)
         planted = self.ref.planted[ahead].copy()
         late = planted[0] & (z > cfg.late_height)
@@ -324,7 +329,7 @@ class CafeMpc:
 
         Args:
             ref: The clip; its first state is where the plant starts.
-            sole_frames: The sole contact frames, in contact-id order.
+            sole_frames: The contact frames of every edge, in contact-id order.
             steps: How much of the reference to execute; plans see the rest. All of it by default.
             max_drift: Base distance from the reference (m) that counts as a failure.
             sim: Simulator to control; without one the plans run through the solver's own contact model.

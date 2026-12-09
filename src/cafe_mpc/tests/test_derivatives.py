@@ -30,12 +30,18 @@ def build(robot: str, with_object: bool):
             hands.append(plant.add_contact(palm.format(side), "object", np.array([0.02, y, 0.01]), rot, 0.8))
     for side in ("left", "right"):
         plant.add_point(palm.format(side))
+    # large enough that the pair overlaps in any pose, so its cost is always on
+    plant.add_sphere_pair(
+        plant.add_sphere(palm.format("left"), np.zeros(3), 1.0),
+        plant.add_sphere("trunk" if robot == "t2" else "Trunk", np.array([0.05, 0.0, 0.1]), 1.0),
+    )
 
     w = Weights()
     rng = np.random.default_rng(1)
     w.q, w.v, w.u = rng.uniform(1, 5, plant.nv), rng.uniform(0.1, 1, plant.nv), rng.uniform(0.1, 1, plant.nu)
     w.point = np.array([10.0, 20.0, 30.0])
     w.landing, w.grasp, w.touch = 50.0, 30.0, 20.0
+    w.self_contact, w.self_margin = 40.0, 0.02
     w.centroidal = rng.uniform(1, 5, 9)
     w.centroidal_force = 0.3
     for name in ("torque", "joint", "joint_vel", "friction", "clearance", "palm_clearance", "centroidal_friction"):

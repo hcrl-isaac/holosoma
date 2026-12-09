@@ -34,6 +34,16 @@ PYBIND11_MODULE(_core, m) {
            })
       .def("add_frame", &Plant::add_frame)
       .def("add_point", &Plant::add_point)
+      .def("add_sphere", &Plant::add_sphere, py::arg("frame"),
+           py::arg("offset"), py::arg("radius"))
+      .def("add_sphere_pair", &Plant::add_sphere_pair)
+      .def_property_readonly("spheres",
+                             [](const Plant &p) {
+                               std::vector<std::string> out;
+                               for (const auto &s : p.spheres)
+                                 out.push_back(s.name);
+                               return out;
+                             })
       .def_property_readonly("joint_names",
                              [](const Plant &p) {
                                return std::vector<std::string>(
@@ -151,7 +161,9 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("clearance", &Weights::clearance)
       .def_readwrite("palm_clearance", &Weights::palm_clearance)
       .def_readwrite("centroidal_friction", &Weights::centroidal_friction)
-      .def_readwrite("min_force", &Weights::min_force);
+      .def_readwrite("min_force", &Weights::min_force)
+      .def_readwrite("self_contact", &Weights::self_contact)
+      .def_readwrite("self_margin", &Weights::self_margin);
 
   py::class_<Options>(m, "Options")
       .def(py::init<>())

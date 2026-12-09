@@ -350,6 +350,29 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
       n.lxx.topLeftCorner(nv, nv).noalias() += dt * b.ddb * g.transpose() * g;
     }
   }
+  if (weights.self_contact > 0) {
+    const double ws = dt * weights.self_contact;
+    std::vector<Vec3> at(p.spheres.size());
+    for (size_t i = 0; i < at.size(); ++i)
+      at[i] = w.data.oMi[p.spheres[i].joint].act(p.spheres[i].point);
+    Mat Jb(3, nv);
+    for (const auto &pair : p.sphere_pairs) {
+      const Sphere &a = p.spheres[pair[0]], &b = p.spheres[pair[1]];
+      const Vec3 d = at[pair[0]] - at[pair[1]];
+      const double len = d.norm(),
+                   gap = len - a.radius - b.radius - weights.self_margin;
+      if (gap >= 0 || len < 1e-9)
+        continue;
+      n.cost += 0.5 * ws * gap * gap;
+      if (!diff)
+        continue;
+      point_jacobian(p, w, a.joint, a.point, Jl, nullptr);
+      point_jacobian(p, w, b.joint, b.point, Jb, nullptr);
+      const Eigen::RowVectorXd gs = (d / len).transpose() * (Jl - Jb);
+      n.lx.head(nv) += ws * gap * gs.transpose();
+      n.lxx.topLeftCorner(nv, nv).noalias() += ws * gs.transpose() * gs;
+    }
+  }
 }
 
 void Solver::eval_centroidal(const Stage &s, bool last, const Vec &x,

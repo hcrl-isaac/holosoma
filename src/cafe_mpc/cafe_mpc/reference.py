@@ -12,7 +12,7 @@ from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation, RotationSpline
 
-from cafe_mpc.robots import SOLE_RADIUS, RobotCfg
+from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, pin_model
 
 
 @dataclass
@@ -66,7 +66,7 @@ class Reference:
     points: np.ndarray
     """Tracked points, shape (T, points, 3): the sole frames, then the palms."""
     planted: np.ndarray
-    """Planted sole edges, shape (T, 4), ordered as ``RobotCfg.sole_frames``."""
+    """Planted edges, shape (T, edges), ordered as ``RobotCfg.contact_frames``."""
     box: BoxTrack | None = None
     """The box's contacts; ``q``, ``v`` and ``a`` then end with its free-floating pose and motion."""
 
@@ -195,13 +195,13 @@ def make_reference(
     rot = RotationSpline(t, Rotation.from_quat(flat[:, 3 + nj :]))(ts).as_quat()
     q = np.hstack([lin[:, :3], rot, lin[:, 3:]])
 
-    model = pin.buildModelFromUrdf(str(cfg.urdf), pin.JointModelFreeFlyer())
+    model = pin_model(cfg)
     data = model.createData()
     v = np.array([pin.difference(model, q[i], q[i + 1]) / dt for i in range(len(q) - 1)])
     v = np.vstack([v, v[-1]])
     a = np.gradient(v, dt, axis=0)
 
-    frames = [model.getFrameId(f) for edge in cfg.sole_frames() for f in edge] + [
+    frames = [model.getFrameId(f) for edge in cfg.contact_frames() for f in edge] + [
         model.getFrameId(f) for f in cfg.palms
     ]
     points = np.empty((len(q), len(frames), 3))
@@ -211,15 +211,18 @@ def make_reference(
         pin.updateFramePlacements(model, data)
         points[i] = [data.oMf[f].translation for f in frames]
 
-    height = points[:, :8, 2].reshape(-1, 4, 2).min(2) - SOLE_RADIUS
-    vel = np.gradient(points[:, :8].reshape(-1, 4, 2, 3).mean(2), dt, axis=0)
+    n_edges = len(cfg.contact_frames())
+    height = points[:, : 2 * n_edges, 2].reshape(len(q), n_edges, 2).min(2) - SOLE_RADIUS
+    vel = np.gradient(points[:, : 2 * n_edges].reshape(len(q), n_edges, 2, 3).mean(2), dt, axis=0)
     planted = (height < contact.height) & (np.linalg.norm(vel, axis=2) < contact.speed)
     hovering = (height < contact.flat_height) & (np.abs(vel[..., 2]) < contact.flat_speed)
-    planted |= hovering & planted[:, [1, 0, 3, 2]]
+    planted |= hovering & planted[:, np.arange(n_edges) ^ 1]
     lift = 1 + gaussian_filter1d(np.gradient(np.gradient(com[:, 2], dt), dt), 0.02 / dt) / 9.81
-    lowest = height.min(1, keepdims=True)
+    # only soles stand in for missing support; a fist must be down on its own
+    soles = height[:, :4]
+    lowest = soles.min(1, keepdims=True)
     unsupported = ~planted.any(1, keepdims=True) & (lift[:, None] > contact.support)
-    planted |= unsupported & (lowest < contact.support_height) & (height < lowest + 0.01)
+    planted[:, :4] |= unsupported & (lowest < contact.support_height) & (soles < lowest + 0.01)
     planted = np.stack([_debounce(p, round(contact.min_time / dt)) for p in planted.T], axis=1)
     _add_steps(planted, points, com, dt, contact)
     return Reference(dt, q, v, a, points, planted)

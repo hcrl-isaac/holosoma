@@ -63,7 +63,7 @@ def plan_clip(
         The plan.
     """
     plan = plan or PlanCfg()
-    soles = [f for e in robot.sole_frames() for f in e]
+    soles = [f for e in robot.contact_frames() for f in e]
     n = len(ref)
     xs: list[np.ndarray] = []
     us: list[np.ndarray] = []

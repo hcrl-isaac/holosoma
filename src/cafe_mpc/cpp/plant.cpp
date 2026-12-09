@@ -81,6 +81,22 @@ int Plant::add_point(const std::string &frame) {
   return static_cast<int>(points.size()) - 1;
 }
 
+int Plant::add_sphere(const std::string &frame, const Vec3 &offset,
+                      double radius) {
+  if (!model.existFrame(frame))
+    throw std::invalid_argument("no frame " + frame);
+  const auto &f = model.frames[model.getFrameId(frame)];
+  spheres.push_back({frame, f.parentJoint, f.placement.act(offset), radius});
+  return static_cast<int>(spheres.size()) - 1;
+}
+
+void Plant::add_sphere_pair(int a, int b) {
+  const int n = static_cast<int>(spheres.size());
+  if (a < 0 || b < 0 || a >= n || b >= n || a == b)
+    throw std::invalid_argument("bad sphere pair");
+  sphere_pairs.push_back({a, b});
+}
+
 Workspace::Workspace(const Plant &plant)
     : data(plant.model), fext(plant.model.njoints, pin::Force::Zero()) {
   const int nv = plant.nv();

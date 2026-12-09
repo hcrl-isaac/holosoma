@@ -11,14 +11,13 @@ import json
 from pathlib import Path
 
 import numpy as np
-import pinocchio as pin
 
 from cafe_mpc.audit import audit
 from cafe_mpc.box import BoxCfg, BoxContacts, attach_box
 from cafe_mpc.mpc import CafeMpc, MpcCfg, Rollout
 from cafe_mpc.plan import PlanCfg, plan_clip
 from cafe_mpc.reference import Reference, load_object, load_qpos, make_reference
-from cafe_mpc.robots import ROBOTS, make_plant
+from cafe_mpc.robots import ROBOTS, make_plant, pin_model
 from cafe_mpc.sim import MujocoPlant
 
 
@@ -63,7 +62,7 @@ def retarget(
     ref = make_reference(qpos[window], fps, rc, cfg.dt, (plant.lower, plant.upper))
     contacts = None
     if box and pose is not None:
-        model = pin.buildModelFromUrdf(str(rc.urdf), pin.JointModelFreeFlyer())
+        model = pin_model(rc)
         ref = attach_box(ref, model, pose[window], fps, rc, box)
         assert ref.box is not None
         contacts = BoxContacts(
@@ -71,7 +70,7 @@ def retarget(
         )
     sim = MujocoPlant(rc, plant, friction, box) if simulate else None
     target = plan_clip(rc, plant, edges, ref, cfg, contacts, plan).ref if plan else ref
-    soles = [f for e in rc.sole_frames() for f in e]
+    soles = [f for e in rc.contact_frames() for f in e]
     roll = CafeMpc(rc, plant, edges, cfg, contacts).run(target, soles, steps, sim=sim)
     return ref, roll, audit(rc, plant, ref, roll, friction, box)
 
