@@ -32,11 +32,15 @@ PRESETS: dict[str, dict] = {
         accel_damp=3.0,
         body_contact_gain=1.5,
     ),
-    # the T1 keypoint route on the T2: feet self-collide by their ankle roll links, wrists held by a posture cost
+    # the T1 keypoint route on the T2: feet self-collide by their ankle roll links, wrists held by a posture cost,
+    # hip yaw and extension capped and each leg's bend plane matched to the source so legs don't twist out
     "t2_keypoint": dict(
         _T1_COMMON,
         self_collision="left_ankle_roll_link:right_ankle_roll_link",
         wrist_cost=0.5,
+        hip_yaw_cap=1.4,
+        hip_extension_cap=1.3,
+        leg_plane_weight=10.0,
         keypoint_weight=50.0,
         joint_angle_weight=20.0,
         root_smooth=20.0,

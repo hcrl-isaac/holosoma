@@ -778,6 +778,15 @@ def main(cfg: RetargetingConfig) -> None:
         # the T2's wrists sit past the last keypoint, so only this cost holds them
         if terms.wrist_cost > 0 and roles["wrist"]:
             retargeter.Q_diag[retargeter._resolve_joint_rows(roles["wrist"])] = terms.wrist_cost
+        # a hip yaw range far past a human's lets the solve twist a leg around and make it up with roll and pitch
+        if terms.hip_yaw_cap is not None:
+            _rows_hy = retargeter._resolve_joint_rows(roles["hip_yaw"])
+            retargeter.q_a_lb[_rows_hy] = np.maximum(retargeter.q_a_lb[_rows_hy], -terms.hip_yaw_cap)
+            retargeter.q_a_ub[_rows_hy] = np.minimum(retargeter.q_a_ub[_rows_hy], terms.hip_yaw_cap)
+        # past ~70 deg of extension the leg reaches its keypoints again flipped behind, with roll at its stop
+        if terms.hip_extension_cap is not None:
+            _rows_hp = retargeter._resolve_joint_rows(roles["hip_pitch"])
+            retargeter.q_a_ub[_rows_hp] = np.minimum(retargeter.q_a_ub[_rows_hp], terms.hip_extension_cap)
         _cap = terms.elbow_cap
         if _cap is not None:
             _left = retargeter._resolve_joint_rows(roles["elbow"][:1])
@@ -785,11 +794,15 @@ def main(cfg: RetargetingConfig) -> None:
             retargeter.q_a_lb[_left] = np.maximum(retargeter.q_a_lb[_left], -_cap)
             retargeter.q_a_ub[_right] = np.minimum(retargeter.q_a_ub[_right], _cap)
         logger.info(
-            "%s manual regularizers: waist cost %.2f, elbow flexion cap %s",
+            "%s manual regularizers: waist cost %.2f, elbow flexion cap %s, hip yaw cap %s, hip extension cap %s",
             robot.upper(),
             retargeter.Q_diag[_rows][0],
             "the robot limit" if _cap is None else f"{_cap:.2f}",
+            terms.hip_yaw_cap,
+            terms.hip_extension_cap,
         )
+    elif terms.hip_yaw_cap is not None or terms.hip_extension_cap is not None:
+        logger.warning("Hip caps are off: they apply only with manual_posture on a robot with joint roles")
 
     # the root quaternion rows (qpos 3..6) otherwise get a knee's scalar smoothing, which lets the torso
     # swing frame to frame while the joints look smooth
@@ -857,6 +870,24 @@ def main(cfg: RetargetingConfig) -> None:
         retargeter.arm_plane_triples = tuple(_tri)
         retargeter.arm_plane_weight = _apw
         logger.info("Arm-plane term: w=%.1f on %d arms", _apw, len(_tri))
+
+    if terms.leg_plane_weight > 0:
+        _names = list(retargeter.laplacian_match_links.keys())
+        _legs = [
+            t
+            for t in (
+                ("L_Hip", "L_Knee", "L_Ankle"),
+                ("R_Hip", "R_Knee", "R_Ankle"),
+                ("LeftUpLeg", "LeftLeg", "LeftFoot"),
+                ("RightUpLeg", "RightLeg", "RightFoot"),
+            )
+            if all(n in _names for n in t)
+        ]
+        retargeter.leg_plane_triples = tuple(_legs)
+        retargeter.leg_plane_weight = terms.leg_plane_weight
+        logger.info("Leg-plane term: w=%.1f on %d legs", terms.leg_plane_weight, len(_legs))
+        if not _legs:
+            logger.warning("Leg-plane term is off: the %s source has no hip-knee-ankle chain", data_format)
 
     # shoulder pitch/roll can overshoot the source arm's angular rate on fast arm motion
     _shs = terms.shoulder_smooth

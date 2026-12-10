@@ -41,6 +41,8 @@ class SolverTerms:
     """Absolute position prior on the arm keypoints."""
     arm_plane_weight: float = 0.0
     """Match the shoulder-elbow-wrist plane normal to the source (fades out for straight arms)."""
+    leg_plane_weight: float = 0.0
+    """Match the hip-knee-ankle plane normal to the source (fades out for straight legs)."""
     foot_yaw_weight: float = 2.0
     """Steer each foot's heading to the source ankle->toe heading."""
     sole_weight: float = 5.0
@@ -65,6 +67,10 @@ class SolverTerms:
     twist_cost: float = 0.0
     wrist_cost: float = 0.0
     """Posture cost on wrist joints no keypoint observes (the T2's three per arm)."""
+    hip_yaw_cap: float | None = None
+    """Hip yaw cap (rad) under ``manual_posture`` that only tightens the robot's range; None keeps it."""
+    hip_extension_cap: float | None = None
+    """Hip extension (positive pitch) cap (rad) under ``manual_posture``; None keeps the robot's range."""
     elbow_cap: float | None = None
     """Elbow flexion cap (rad) under ``manual_posture`` that only tightens the robot's range; None keeps it."""
     straight_twist_weight: float = 0.0
