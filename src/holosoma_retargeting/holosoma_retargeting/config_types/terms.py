@@ -147,6 +147,18 @@ class SolverTerms:
     box_grip_palm_weight: float = 0.0
     """With ``sides`` and ``box_grip_lift``, turn each palm flat onto the face it holds (0 = off): for robots with
     wrists, whose hands can otherwise meet the box edge-on."""
+    palm_ground_weight: float = 0.0
+    """Turn each palm flat onto the ground while its source hand is near the floor (0 = off): for robot-only clips
+    whose source has no finger joints, such as handstands and cartwheels."""
+    palm_ground_height: tuple[float, float] = (0.10, 0.20)
+    """Source hand heights, m: the palm pull is full below the first and gone above the second."""
+    palm_ground_hands: str = "L_Wrist:left_palm_link,R_Wrist:right_palm_link"
+    """Comma-separated ``source keypoint:robot palm body`` pairs the palm pull acts on; the body's -z is its palm."""
+    palm_ground_press_weight: float = 0.0
+    """With ``palm_ground_weight``, also lower each palm body to ``palm_ground_lift`` while its source hand is below
+    the first ``palm_ground_height`` (0 = off)."""
+    palm_ground_lift: float = 0.027
+    """Height (m) of the palm body over the floor when its palm lies flat on it; 0.027 fits the T2 hand mesh."""
     stance_floor_weight: float = 0.0
     """Hold a foot the source plants flat on the floor (exact penalty on its sole spheres' heights, 0 = off)."""
     stance_floor_height: float = 0.02

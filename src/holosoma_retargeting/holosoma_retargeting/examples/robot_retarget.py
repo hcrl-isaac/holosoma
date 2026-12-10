@@ -1270,6 +1270,31 @@ def main(cfg: RetargetingConfig) -> None:
                 len(human_joints),
             )
 
+    if terms.palm_ground_weight > 0:
+        low, high = terms.palm_ground_height
+        if not low < high:
+            raise ValueError(f"palm_ground_height needs low < high, got {terms.palm_ground_height}")
+        hands = []
+        for pair in (p.strip() for p in terms.palm_ground_hands.split(",") if p.strip()):
+            key, sep, body = (x.strip() for x in pair.partition(":"))
+            if not sep or key not in retargeter.laplacian_match_links:
+                raise ValueError(f"palm_ground_hands entry {pair!r} needs a mapped source keypoint:palm body")
+            if mujoco.mj_name2id(retargeter.robot_model, mujoco.mjtObj.mjOBJ_BODY, body) < 0:
+                raise ValueError(f"palm_ground_hands body {body!r} is not in the {robot} model")
+            hands.append((key, body))
+        retargeter.palm_ground_weight = terms.palm_ground_weight
+        retargeter.palm_ground_height = (low, high)
+        retargeter.palm_ground_press_weight = terms.palm_ground_press_weight
+        retargeter.palm_ground_lift = terms.palm_ground_lift
+        retargeter.palm_ground_hands = tuple(hands)
+        logger.info(
+            "Palm-ground term: w=%.1f, press w=%.1f, hands %s, full below %.2f m and off above %.2f m",
+            terms.palm_ground_weight,
+            terms.palm_ground_press_weight,
+            hands,
+            low,
+            high,
+        )
     if terms.box_grip_weight > 0 and task_type == "object_interaction":
         retargeter.box_grip_weight = terms.box_grip_weight
         retargeter.box_grip_depth = terms.box_grip_depth
