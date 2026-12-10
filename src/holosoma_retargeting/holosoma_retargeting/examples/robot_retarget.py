@@ -1275,6 +1275,16 @@ def main(cfg: RetargetingConfig) -> None:
         retargeter.box_grip_depth = terms.box_grip_depth
         retargeter.box_grip_contact = terms.box_grip_contact
         retargeter.box_grip_keys = tuple(k.strip() for k in terms.box_grip_keys.split(",") if k.strip())
+        _missing = [k for k in retargeter.box_grip_keys if k not in retargeter.laplacian_match_links]
+        if _missing:
+            raise ValueError(f"box_grip_keys {_missing} are not in the {robot} keypoint mapping")
+        _not_hands = [
+            retargeter.laplacian_match_links[k]
+            for k in retargeter.box_grip_keys
+            if not any(w in retargeter.laplacian_match_links[k] for w in ("palm", "hand"))
+        ]
+        if _not_hands:
+            logger.warning("Box grip holds %s, which are not palm or hand bodies; check box_grip_keys", _not_hands)
         retargeter.box_grip_mode = terms.box_grip_mode
         retargeter.box_grip_penetration = terms.box_grip_penetration
         retargeter.box_grip_palm_weight = terms.box_grip_palm_weight

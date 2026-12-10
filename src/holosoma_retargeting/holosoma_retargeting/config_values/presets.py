@@ -85,7 +85,7 @@ PRESETS: dict[str, dict] = {
         accel_damp=0.0,
         arm_plane_weight=0.5,
         body_contact_root=60.0,
-        # the palm, not the wrist, holds the box; gripping at the wrist bends it ~40 deg off the forearm
+        # the palm, not the wrist, holds the box
         box_grip_keys="L_Middle1,R_Middle1",
     ),
 }

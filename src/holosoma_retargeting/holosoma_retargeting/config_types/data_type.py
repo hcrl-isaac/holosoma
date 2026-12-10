@@ -266,7 +266,8 @@ JOINTS_MAPPINGS = {
         "L_Wrist": "left_hand_sphere_link",
         "R_Wrist": "right_hand_sphere_link",
     },
-    # T2 (with Booster's Revo2 hands welded open): the pelvis is the waist's last link, the palm a point mid-hand
+    # T2 (with Booster's Revo2 hands welded open): the pelvis is the waist's last link; Wrist is the wrist roll
+    # link and Middle1 the palm, so palm terms (box_grip_keys) take Middle1
     ("smplh", "t2"): {
         "Pelvis": "waist_yaw_link",
         "L_Hip": "left_hip_pitch_link",
