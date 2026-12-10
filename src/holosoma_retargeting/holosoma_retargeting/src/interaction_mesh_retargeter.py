@@ -162,6 +162,12 @@ class InteractionMeshRetargeter:
         self.box_grip_penetration = 0.0
         self.box_grip_palm_weight = 0.0  # > 0: turn each palm flat onto the face it holds
         self.box_grip_palm_normal = (0.0, 0.0, -1.0)  # the way the palm faces, in the palm keypoint body's frame
+        self.palm_ground_weight = 0.0  # > 0: turn a palm flat onto the ground while its source hand is down
+        # source hand height (m) at which that pull is full, and where it is gone
+        self.palm_ground_height = (0.10, 0.20)
+        self.palm_ground_hands: tuple[tuple[str, str], ...] = ()  # (source keypoint, robot palm body) per hand
+        self.palm_ground_press_weight = 0.0  # > 0: also lower a down palm body to palm_ground_lift
+        self.palm_ground_lift = 0.027  # palm body height (m) when its palm lies flat on the floor
         self.box_grip_gain: np.ndarray | None = None  # (T,) in [0, 1]: the palm terms' weight, eased around a hold
         self.hug_arm_weight = 0.0  # > 0: hold the arms' hug closure while the box is held
         self.hug_center_weight = 0.0  # pull of the palms onto the box center (hug) or their faces' middles (flat palms)
@@ -1424,6 +1430,35 @@ class InteractionMeshRetargeter:
                 _add_term(
                     "ball_clearance",
                     self.ball_weight * cp.sum_squares(cp.pos(-(rows @ dqa + (dist[deepest] - keep_out)))),
+                )
+
+        # Palm on the ground: source data without finger joints leaves the hand's roll free, so a robot hand meets the
+        # floor on its fingertips or edge. Turn the palm normal down, fading in as the source hand nears the floor.
+        if self.palm_ground_weight > 0 and human_src_pts is not None and self.object_name == "ground" and not init_t:
+            low, high = self.palm_ground_height
+            for key, body in self.palm_ground_hands:
+                if key not in robot_link_keys:
+                    continue
+                gain = float(np.clip((high - human_src_pts[robot_link_keys.index(key)][2]) / (high - low), 0.0, 1.0))
+                if gain <= 0:
+                    continue
+                bid = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, body)
+                normal_now = self._body_rot(q, bid) @ np.asarray(self.box_grip_palm_normal)
+                if self.palm_ground_press_weight > 0:
+                    # a palm turned flat lifts the hand off the floor unless the arm lowers it back down
+                    drop = self.palm_ground_lift - float(self.robot_data.xpos[bid][2])
+                    Jz = self._calc_pos_jacobian(bid)[2, self.q_a_indices]
+                    _add_term("palm_press", gain * self.palm_ground_press_weight * cp.square(Jz @ dqa - drop))
+                target = np.array([0.0, 0.0, -1.0])
+                turn = np.cross(normal_now, target)
+                sin_a = float(np.linalg.norm(turn))
+                if sin_a < 1e-8:
+                    continue
+                error = turn / sin_a * float(np.arctan2(sin_a, float(np.dot(normal_now, target))))
+                keep_tilt = np.eye(3) - np.outer(normal_now, normal_now)
+                Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
+                _add_term(
+                    "palm_ground", gain * self.palm_ground_weight * cp.sum_squares(keep_tilt @ (Jr @ dqa - error))
                 )
 
         # Box grip: the source's hands float off or sink into its box, so a palm only touching the face exerts no

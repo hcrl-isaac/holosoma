@@ -1270,6 +1270,14 @@ def main(cfg: RetargetingConfig) -> None:
                 len(human_joints),
             )
 
+    retargeter.palm_ground_weight = terms.palm_ground_weight
+    retargeter.palm_ground_height = (terms.palm_ground_height[0], terms.palm_ground_height[1])
+    retargeter.palm_ground_press_weight = terms.palm_ground_press_weight
+    retargeter.palm_ground_lift = terms.palm_ground_lift
+    retargeter.palm_ground_hands = tuple(
+        (key.strip(), body.strip())
+        for key, body in (pair.split(":") for pair in terms.palm_ground_hands.split(",") if pair.strip())
+    )
     if terms.box_grip_weight > 0 and task_type == "object_interaction":
         retargeter.box_grip_weight = terms.box_grip_weight
         retargeter.box_grip_depth = terms.box_grip_depth
