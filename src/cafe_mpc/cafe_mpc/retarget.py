@@ -98,6 +98,9 @@ def main() -> None:
     ap.add_argument("--box-mass", type=float, default=1.25)
     ap.add_argument("--model-only", action="store_true", help="run the plans through the solver's model, not MuJoCo")
     ap.add_argument("--plan", action="store_true", help="solve the whole clip first and track that")
+    ap.add_argument(
+        "--plan-start", choices=("rest", "reference"), default="rest", help="plan from rest or the reference's velocity"
+    )
     ap.add_argument("--grasp-from", choices=("robot", "source"), default="robot", help="what times the grasps")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="MpcCfg fields, as JSON values")
     ap.add_argument("--out", type=Path)
@@ -113,7 +116,7 @@ def main() -> None:
         args.friction,
         not args.model_only,
         box,
-        PlanCfg() if args.plan else None,
+        PlanCfg(from_rest=args.plan_start == "rest") if args.plan else None,
         args.grasp_from,
     )
     print(json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in metrics.items()}, indent=1))
