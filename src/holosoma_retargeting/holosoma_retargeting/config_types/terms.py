@@ -136,7 +136,7 @@ class SolverTerms:
     box_grip_contact: float = 0.05
     """Source hand-to-box surface distance counted as touching, m (in the scaled solve frame)."""
     box_grip_keys: str = "L_Wrist,R_Wrist"
-    """Source keypoints mapped to the robot palms (left first), comma-separated."""
+    """Source keypoints that map to the robot palms (left first), comma-separated; the T2 palms are L/R_Middle1."""
     box_grip_lift: float = 0.0
     """With ``sides``, also hold the palms on the box while it is this far above its lowest height, m (0 = off)."""
     box_grip_penetration: float = 0.0
