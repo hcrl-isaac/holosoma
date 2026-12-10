@@ -794,11 +794,15 @@ def main(cfg: RetargetingConfig) -> None:
             retargeter.q_a_lb[_left] = np.maximum(retargeter.q_a_lb[_left], -_cap)
             retargeter.q_a_ub[_right] = np.minimum(retargeter.q_a_ub[_right], _cap)
         logger.info(
-            "%s manual regularizers: waist cost %.2f, elbow flexion cap %s",
+            "%s manual regularizers: waist cost %.2f, elbow flexion cap %s, hip yaw cap %s, hip extension cap %s",
             robot.upper(),
             retargeter.Q_diag[_rows][0],
             "the robot limit" if _cap is None else f"{_cap:.2f}",
+            terms.hip_yaw_cap,
+            terms.hip_extension_cap,
         )
+    elif terms.hip_yaw_cap is not None or terms.hip_extension_cap is not None:
+        logger.warning("Hip caps are off: they apply only with manual_posture on a robot with joint roles")
 
     # the root quaternion rows (qpos 3..6) otherwise get a knee's scalar smoothing, which lets the torso
     # swing frame to frame while the joints look smooth
@@ -882,6 +886,8 @@ def main(cfg: RetargetingConfig) -> None:
         retargeter.leg_plane_triples = tuple(_legs)
         retargeter.leg_plane_weight = terms.leg_plane_weight
         logger.info("Leg-plane term: w=%.1f on %d legs", terms.leg_plane_weight, len(_legs))
+        if not _legs:
+            logger.warning("Leg-plane term is off: the %s source has no hip-knee-ankle chain", data_format)
 
     # shoulder pitch/roll can overshoot the source arm's angular rate on fast arm motion
     _shs = terms.shoulder_smooth
