@@ -203,6 +203,8 @@ class InteractionMeshRetargeter:
         # steered to the source's, which fixes the elbow swivel branch without a joint target.
         self.arm_plane_triples: tuple[tuple[str, str, str], ...] = ()
         self.arm_plane_weight = 0.0
+        self.leg_plane_triples: tuple[tuple[str, str, str], ...] = ()
+        self.leg_plane_weight = 0.0
         # Tolerance for foot sticking constraints in x, y.
         self.foot_sticking_tolerance = foot_sticking_tolerance
         self.stick_tol_seq: np.ndarray | None = None  # optional (T, 2) per-frame [left, right] sticking band, metres
@@ -1222,10 +1224,16 @@ class InteractionMeshRetargeter:
                 Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
                 _add_term("foot_yaw", self.foot_yaw_weight * cp.square(Jr[2] @ dqa - err))
 
-        # Arm plane: the upper-arm twist is unobserved by positions, so match the shoulder-elbow-wrist plane
-        # normal to the source's (relative shape only, no joint target).
-        if self.arm_plane_weight > 0 and human_src_pts is not None and self.arm_plane_triples:
-            for triple in self.arm_plane_triples:
+        # Limb planes: a limb's twist is unobserved by positions, so match the shoulder-elbow-wrist and
+        # hip-knee-ankle plane normals to the source's (relative shape only, no joint target).
+        limb_planes = (
+            ("arm_plane", self.arm_plane_weight, self.arm_plane_triples),
+            ("leg_plane", self.leg_plane_weight, self.leg_plane_triples),
+        )
+        for plane_name, plane_weight, triples in limb_planes:
+            if plane_weight <= 0 or human_src_pts is None:
+                continue
+            for triple in triples:
                 if not all(n in J_OC_dict for n in triple):
                     continue
                 s_, e_, w_ = (p_OC_dict[n] for n in triple)
@@ -1239,7 +1247,7 @@ class InteractionMeshRetargeter:
                 u_s, v_s = human_src_pts[i_e] - human_src_pts[i_s], human_src_pts[i_w] - human_src_pts[i_e]
                 n_src = np.cross(u_s, v_s)
                 sin_bend = float(np.linalg.norm(n_src) / (np.linalg.norm(u_s) * np.linalg.norm(v_s) + 1e-9))
-                # the plane is undefined for a straight arm, so fade the term in between 15 and 35 deg of bend
+                # the plane is undefined for a straight limb, so fade the term in between 15 and 35 deg of bend
                 gate = float(
                     np.clip(
                         (sin_bend - np.sin(np.radians(15))) / (np.sin(np.radians(35)) - np.sin(np.radians(15))),
@@ -1258,9 +1266,7 @@ class InteractionMeshRetargeter:
                 dn = skew(u) @ (Jw_ - Je_) - skew(vv) @ (Je_ - Js_)
                 # normalize by segment lengths, not |n|, which nears zero at small bends and blows up the curvature
                 scale = float(np.linalg.norm(u) * np.linalg.norm(vv) + 1e-9)
-                _add_term(
-                    "arm_plane", gate * self.arm_plane_weight * cp.sum_squares((dn @ dqa + (n_now - n_tgt)) / scale)
-                )
+                _add_term(plane_name, gate * plane_weight * cp.sum_squares((dn @ dqa + (n_now - n_tgt)) / scale))
 
         # Ball clearance: each foot keeps the human's own clearance from the unscaled ball, one-sided because
         # the ball track is registered to the mocap only to within a few cm.
