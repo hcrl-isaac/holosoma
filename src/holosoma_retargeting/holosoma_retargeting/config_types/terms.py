@@ -153,9 +153,10 @@ class SolverTerms:
     palm_ground_height: tuple[float, float] = (0.10, 0.20)
     """Source hand heights, m: the palm pull is full below the first and gone above the second."""
     palm_ground_hands: str = "L_Wrist:left_palm_link,R_Wrist:right_palm_link"
-    """Comma-separated ``source keypoint:robot palm body`` pairs the palm pull acts on."""
+    """Comma-separated ``source keypoint:robot palm body`` pairs the palm pull acts on; the body's -z is its palm."""
     palm_ground_press_weight: float = 0.0
-    """With ``palm_ground_weight``, also lower each down palm body to ``palm_ground_lift`` (0 = off)."""
+    """With ``palm_ground_weight``, also lower each palm body to ``palm_ground_lift`` while its source hand is below
+    the first ``palm_ground_height`` (0 = off)."""
     palm_ground_lift: float = 0.027
     """Height (m) of the palm body over the floor when its palm lies flat on it; 0.027 fits the T2 hand mesh."""
     stance_floor_weight: float = 0.0

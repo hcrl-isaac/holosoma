@@ -1443,9 +1443,10 @@ class InteractionMeshRetargeter:
                 if gain <= 0:
                     continue
                 bid = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, body)
-                normal_now = self._body_rot(q, bid) @ np.asarray(self.box_grip_palm_normal)
-                if self.palm_ground_press_weight > 0:
-                    # a palm turned flat lifts the hand off the floor unless the arm lowers it back down
+                normal_now = self._body_rot(q, bid) @ np.array([0.0, 0.0, -1.0])
+                if self.palm_ground_press_weight > 0 and gain >= 1.0:
+                    # a palm turned flat lifts the hand off the floor unless the arm lowers it back down; only
+                    # once the source hand is fully down, so the robot hand does not land early
                     drop = self.palm_ground_lift - float(self.robot_data.xpos[bid][2])
                     Jz = self._calc_pos_jacobian(bid)[2, self.q_a_indices]
                     _add_term("palm_press", gain * self.palm_ground_press_weight * cp.square(Jz @ dqa - drop))
