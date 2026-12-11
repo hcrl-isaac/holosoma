@@ -22,6 +22,21 @@ _T1_COMMON = {
     "joint_smooth": 2.0,
 }
 
+# a source hand resting on the hip lands inside the T2's wider hips, so forearms and hands collide with the torso
+_T2_SELF_COLLISION = ",".join(
+    ["left_ankle_roll_link:right_ankle_roll_link"]
+    + [
+        f"{side}_{hand}:{body}"
+        for side in ("left", "right")
+        for hand in ("elbow_yaw_link", "wrist_pitch_link", "wrist_roll_link")
+        for body in (
+            "trunk",
+            "waist_yaw_link",
+            *(f"{s}_hip_{j}_link" for s in ("left", "right") for j in ("pitch", "roll")),
+        )
+    ]
+)
+
 PRESETS: dict[str, dict] = {
     # keypoint + joint-angle tracking on top of the mesh, for non-manipulation corpora (AMASS)
     "t1_keypoint": dict(
@@ -32,12 +47,11 @@ PRESETS: dict[str, dict] = {
         accel_damp=3.0,
         body_contact_gain=1.5,
     ),
-    # the T1 keypoint route on the T2: feet self-collide by their ankle roll links, wrists held by a posture cost,
-    # hip yaw and extension capped, each leg's bend plane and the pelvis tilt matched to the source, and an arm
-    # that leaves a shoulder singularity on the wrong branch re-solved
+    # the T1 keypoint route on the T2 with wrist posture, hands kept off the torso, capped hip yaw and extension,
+    # each leg's bend plane and the pelvis tilt matched to the source, and wrong-branch shoulders re-solved
     "t2_keypoint": dict(
         _T1_COMMON,
-        self_collision="left_ankle_roll_link:right_ankle_roll_link",
+        self_collision=_T2_SELF_COLLISION,
         wrist_cost=0.5,
         hip_yaw_cap=1.4,
         hip_extension_cap=1.3,
