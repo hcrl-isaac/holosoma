@@ -908,6 +908,23 @@ def main(cfg: RetargetingConfig) -> None:
         else:
             logger.warning("Pelvis-tilt term is off: the %s source has no hips-spine and hip keypoints", data_format)
 
+    if terms.arm_branch_err > 0:
+        _map = retargeter.laplacian_match_links
+        retargeter.arm_branch_pairs = tuple(
+            (s, e, _map[s], _map[e])
+            for s, e in (
+                ("L_Shoulder", "L_Elbow"),
+                ("R_Shoulder", "R_Elbow"),
+                ("LeftArm", "LeftForeArm"),
+                ("RightArm", "RightForeArm"),
+            )
+            if s in _map and e in _map
+        )
+        retargeter.arm_branch_err = terms.arm_branch_err
+        retargeter.arm_branch_lookback = terms.arm_branch_lookback
+        retargeter.arm_branch_weight = terms.arm_branch_weight
+        logger.info("Arm-branch repair: %.0f deg on %d arms", terms.arm_branch_err, len(retargeter.arm_branch_pairs))
+
     # shoulder pitch/roll can overshoot the source arm's angular rate on fast arm motion
     _shs = terms.shoulder_smooth
     if _shs > 0 and retargeter.q_a_init_idx == -7:

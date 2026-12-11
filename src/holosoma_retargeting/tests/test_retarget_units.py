@@ -165,3 +165,41 @@ def test_a_frozen_velocity_map_raises():
     stub._build_transform_qdot_to_qvel_fast = lambda: np.zeros((stub.robot_model.nv, stub.robot_model.nq))
     with pytest.raises(RuntimeError, match="frozen"):
         InteractionMeshRetargeter._check_velocity_map(stub)
+
+
+def _t1_arm_stub():
+    stub = _t1_solver_stub(arm_branch_pairs=(("RightArm", "RightForeArm", "AR1", "AR3"),), arm_branch_err=35.0)
+    model = stub.robot_model
+    stub.demo_joints = ["RightArm", "RightForeArm"]
+    stub._branch_data = None
+    stub.q_a_indices = np.arange(model.nq)
+    stub.q_a_lb, stub.q_a_ub = np.full(model.nq, -np.pi), np.full(model.nq, np.pi)
+    for j in range(model.njnt):
+        if model.jnt_limited[j]:
+            stub.q_a_lb[model.jnt_qposadr[j]], stub.q_a_ub[model.jnt_qposadr[j]] = model.jnt_range[j]
+    for name in ("_body_id", "_upper_arm_err", "_shoulder_cols"):
+        setattr(stub, name, getattr(InteractionMeshRetargeter, name).__get__(stub))
+    return stub
+
+
+def test_the_shoulder_hinges_are_pitch_then_roll():
+    stub = _t1_arm_stub()
+    model = stub.robot_model
+    cols = stub._shoulder_cols("AR1", "AR3")
+    names = [next(model.joint(j).name for j in range(model.njnt) if model.jnt_qposadr[j] == c) for c in cols]
+    assert names == ["Right_Shoulder_Pitch", "Right_Shoulder_Roll"]
+
+
+def test_the_arm_seed_recovers_the_source_upper_arm_direction():
+    stub = _t1_arm_stub()
+    cols = stub._shoulder_cols("AR1", "AR3")
+    q_src = np.copy(stub.robot_model.qpos0)
+    q_src[cols] = (-0.5, 1.2)
+    data = mujoco.MjData(stub.robot_model)
+    data.qpos[:] = q_src
+    mujoco.mj_kinematics(stub.robot_model, data)
+    src = np.stack([data.xpos[stub._body_id("AR1")], data.xpos[stub._body_id("AR3")]])
+    q = np.copy(stub.robot_model.qpos0)
+    assert stub._upper_arm_err(q, src, 0) > 35.0
+    q[cols] = InteractionMeshRetargeter._arm_seed(stub, q, src, 0, cols, q[cols])
+    assert stub._upper_arm_err(q, src, 0) < 8.0  # within 5 deg of the 3 deg grid's best

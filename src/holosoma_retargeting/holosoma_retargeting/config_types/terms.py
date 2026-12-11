@@ -47,6 +47,12 @@ class SolverTerms:
     """Match the pelvis up axis (hips to spine) to the source's; yaw stays with the keypoints."""
     pelvis_pitch_offset: float = 0.0
     """Forward pitch (rad) from the source's hips-to-spine axis to the robot pelvis's up axis at the same posture."""
+    arm_branch_err: float = 0.0
+    """Upper-arm direction error (deg) past which a stretch is re-solved onto another shoulder branch (0 = off)."""
+    arm_branch_lookback: int = 15
+    """Frames before the error onset that the re-solve rewinds to."""
+    arm_branch_weight: float = 10.0
+    """Weight of the shoulder-angle prior that steers the re-solve onto the new branch."""
     foot_yaw_weight: float = 2.0
     """Steer each foot's heading to the source ankle->toe heading."""
     sole_weight: float = 5.0

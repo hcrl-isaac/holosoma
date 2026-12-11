@@ -140,6 +140,14 @@ class InteractionMeshRetargeter:
         self.pelvis_up_seq: np.ndarray | None = None
         self.pelvis_tilt_weight = 0.0
         self.pelvis_body = ""
+        # Upper-arm branch repair: an arm leaving a shoulder singularity can exit on a branch that later pins a
+        # joint at its stop. Each pair is (source shoulder, source elbow, robot shoulder link, robot elbow link).
+        self.arm_branch_pairs: tuple[tuple[str, str, str, str], ...] = ()
+        self.arm_branch_err = 0.0
+        self.arm_branch_lookback = 15
+        self.arm_branch_weight = 10.0
+        self.arm_prior: dict[int, list[tuple[np.ndarray, np.ndarray, float]]] = {}
+        self._branch_data: mujoco.MjData | None = None
         self._sole_body_id_cache: dict[str, list[int]] = {}
         self._foot_geoms: frozenset[int] | None = None
         # Solver-frame centres (T, 3) of an object that does not scale with the human (NaN where absent),
@@ -678,8 +686,12 @@ class InteractionMeshRetargeter:
 
         print(f"\nStarting motion retargeting for {num_frames} frames...")
 
-        with tqdm(range(num_frames)) as pbar:
-            for i in pbar:
+        self.arm_prior = {}
+        repair = self.arm_branch_err > 0 and bool(self.arm_branch_pairs) and not self.debug
+        fix_state: dict[int, dict] = {}  # arm index -> the pending or spent repair of its current bad stretch
+        with tqdm(total=num_frames) as pbar:
+            i = 0
+            while i < num_frames:
                 # Get object poses and transform points
                 object_quat_demo = object_poses[i, 3:]
                 object_trans_demo = object_poses[i, :3]
@@ -765,6 +777,18 @@ class InteractionMeshRetargeter:
                     self.draw_q(q)
 
                 pbar.set_postfix(cost=cost)
+                back = (
+                    self._arm_branch_step(i, human_joint_motions, retargeted_motions, tetrahedra, fix_state)
+                    if repair
+                    else None
+                )
+                q = np.copy(retargeted_motions[-1])  # a rewind or restore changes which frame warm-starts the next
+                if back is None:
+                    i += 1
+                    pbar.update(1)
+                else:
+                    pbar.update(back - i)
+                    i = back
 
         # Remove previous debug visualization
         if self.debug:
@@ -1229,6 +1253,10 @@ class InteractionMeshRetargeter:
                     Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
                     _add_term("pelvis_tilt", self.pelvis_tilt_weight * cp.sum_squares(keep_tilt @ (Jr @ dqa - error)))
 
+        # arm branch prior: steers a re-solved arm through a shoulder singularity onto the branch it needs later
+        for rows, target, w_p in self.arm_prior.get(frame_idx, ()):
+            _add_term("arm_branch", w_p * cp.sum_squares(dqa[rows] + q_a_n_last[rows] - target))
+
         # foot heading: steer the foot body's forward axis (toward its toe sphere) to the source ankle->toe
         # heading, yaw only so it never fights the sole-normal term
         if self.foot_yaw_weight > 0 and self.foot_yaw_seq is not None and not init_t:
@@ -1522,6 +1550,144 @@ class InteractionMeshRetargeter:
                 for name in self.task_constants.SOLE_LINKS[side]
             ]
         return self._sole_body_id_cache[side]
+
+    def _shoulder_cols(self, shoulder: str, elbow: str) -> np.ndarray:
+        """Find the two hinges that aim an upper arm.
+
+        Args:
+            shoulder: Robot body the source shoulder maps to.
+            elbow: Robot body the source elbow maps to.
+
+        Returns:
+            qpos addresses of the two hinges nearest the trunk on the elbow's chain whose axes pass within 8 cm
+            of the shoulder (so waist joints and upper-arm twists are skipped).
+        """
+        m = self.robot_model
+        d = mujoco.MjData(m)
+        mujoco.mj_kinematics(m, d)
+        origin, bid = d.xpos[self._body_id(shoulder)], self._body_id(elbow)
+        cols: list[int] = []
+        while bid > 0:
+            jids = range(m.body_jntadr[bid], m.body_jntadr[bid] + m.body_jntnum[bid])
+            cols += [
+                int(m.jnt_qposadr[j])
+                for j in jids
+                if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE and np.linalg.norm(d.xanchor[j] - origin) < 0.08
+            ]
+            bid = int(m.body_parentid[bid])
+        return np.array(cols[-2:][::-1] if len(cols) >= 2 else [], dtype=int)
+
+    def _upper_arm_err(self, q: np.ndarray, src: np.ndarray, k: int) -> float:
+        """Angle between the robot's and the source's shoulder-to-elbow directions.
+
+        Args:
+            q: Robot configuration.
+            src: (num_joints, 3) source joints of the same frame, in ``demo_joints`` order.
+            k: Index into ``arm_branch_pairs``.
+
+        Returns:
+            The angle in degrees.
+        """
+        src_s, src_e, rob_s, rob_e = self.arm_branch_pairs[k]
+        if self._branch_data is None:
+            self._branch_data = mujoco.MjData(self.robot_model)
+        d = self._branch_data
+        d.qpos[:] = q
+        mujoco.mj_kinematics(self.robot_model, d)
+        r = d.xpos[self._body_id(rob_e)] - d.xpos[self._body_id(rob_s)]
+        u = src[self.demo_joints.index(src_e)] - src[self.demo_joints.index(src_s)]
+        c = float(r @ u) / (np.linalg.norm(r) * np.linalg.norm(u) + 1e-12)
+        return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
+
+    def _arm_seed(self, q: np.ndarray, src: np.ndarray, k: int, cols: np.ndarray, ref: np.ndarray):
+        """Grid the two shoulder hinges for the upper-arm direction nearest the source.
+
+        Args:
+            q: Robot configuration; only ``cols`` vary.
+            src: (num_joints, 3) source joints of the same frame.
+            k: Index into ``arm_branch_pairs``.
+            cols: qpos addresses of the shoulder hinges.
+            ref: Shoulder angles to stay near among the near-best grid points.
+
+        Returns:
+            The shoulder angles, or None when no point in range comes within ``arm_branch_err``.
+        """
+        rows = [int(np.flatnonzero(self.q_a_indices == c)[0]) for c in cols]
+        grids = [np.arange(self.q_a_lb[r], self.q_a_ub[r], np.radians(3.0)) for r in rows]
+        qt, best = np.copy(q), []
+        for a in grids[0]:
+            for b in grids[1]:
+                qt[cols] = (a, b)
+                best.append((self._upper_arm_err(qt, src, k), a, b))
+        errs = np.array([e for e, _, _ in best])
+        if errs.min() >= self.arm_branch_err:
+            return None
+        near = [np.array((a, b)) for e, a, b in best if e <= errs.min() + 5.0]
+        return min(near, key=lambda x: float(np.linalg.norm(x - ref)))
+
+    def _arm_branch_step(self, i, human, motions, tetrahedra, state):
+        """Rewind to re-solve an arm that left the source's upper-arm direction, steered onto the branch it needs.
+
+        Args:
+            i: Frame just solved (its solution is ``motions[-1]``).
+            human: (num_frames, num_joints, 3) source joints.
+            motions: Accepted solutions, the initial guess first; truncated or restored in place.
+            tetrahedra: Per-frame interaction meshes; truncated or restored with ``motions``.
+            state: Per-arm repair state, carried across calls.
+
+        Returns:
+            The frame to resume from, or None to go on to the next frame.
+        """
+        dump = getattr(self, "_dump_targets", None)
+        pending = any(st.get("check") is not None for st in state.values())
+        for k in range(len(self.arm_branch_pairs)):
+            err, st = self._upper_arm_err(motions[-1], human[i], k), state.get(k)
+            if st is not None and st.get("check") == i:
+                st["check"] = None
+                if err >= st["err"]:  # the repair did not help: put the first solve back
+                    b = st["b"]
+                    motions[b + 1 :], tetrahedra[b:] = st["motions"], st["tetra"]
+                    if dump is not None:
+                        dump[b:] = st["dump"]
+                    for j in range(b, i + 1):
+                        self.arm_prior[j] = [p for p in self.arm_prior.get(j, []) if p[0] is not st["rows"]]
+                print(
+                    f"[arm-branch] arm {k} frame {i}: {st['err']:.0f} -> {err:.0f} deg,",
+                    "kept the first solve" if err >= st["err"] else "kept the re-solve",
+                )
+                pending = False
+                continue
+            if err < self.arm_branch_err:
+                if st is not None and st.get("check") is None:
+                    state.pop(k)
+                continue
+            if st is not None or pending:
+                continue
+            b = max(1, i - self.arm_branch_lookback)
+            cols = self._shoulder_cols(*self.arm_branch_pairs[k][2:])
+            seed = None if len(cols) < 2 else self._arm_seed(motions[-1], human[i], k, cols, motions[b][cols])
+            if seed is None:
+                state[k] = {"check": None}
+                continue
+            rows = np.array([int(np.flatnonzero(self.q_a_indices == c)[0]) for c in cols])
+            start = motions[b][cols]
+            for j in range(b, i + 1):
+                target = start + (j - b + 1) / (i - b + 1) * (seed - start)
+                self.arm_prior.setdefault(j, []).append((rows, target, self.arm_branch_weight))
+            state[k] = {
+                "check": i,
+                "err": err,
+                "b": b,
+                "rows": rows,
+                "motions": motions[b + 1 :],
+                "tetra": tetrahedra[b:],
+            }
+            if dump is not None:
+                state[k]["dump"] = dump[b:]
+                del dump[b:]
+            del motions[b + 1 :], tetrahedra[b:]
+            return b
+        return None
 
     def _body_id(self, name: str) -> int:
         """Look up a body id by name.
