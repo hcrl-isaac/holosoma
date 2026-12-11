@@ -546,7 +546,8 @@ def _hand_contact_specs(retargeter, terms: SolverTerms, roles: dict[str, tuple[s
     """Per-hand keypoints, collision geoms and wrist rows for the hand-on-thigh contact term.
 
     Returns:
-        One ``(hand kp, ((hip kp, knee kp), ...), hand geoms, leg geoms, wrist rows)`` per hand the source has.
+        One ``(hand kp, ((hip kp, knee kp), ...), hand geoms, leg geoms, wrist rows, arm rows)`` per hand the source
+        has; arm rows are the joints that move the hand but not the legs, the only ones the term may move.
     """
     names = list(retargeter.laplacian_match_links.keys())
     m = retargeter.robot_model
@@ -569,9 +570,26 @@ def _hand_contact_specs(retargeter, terms: SolverTerms, roles: dict[str, tuple[s
     hand_parts = [b.strip() for b in terms.hand_contact_hand_bodies.split(",") if b.strip()]
     leg_parts = [b.strip() for b in terms.hand_contact_leg_bodies.split(",") if b.strip()]
     legs = geoms([f"{s}_{b}" for s in ("left", "right") for b in leg_parts])
+
+    def ancestors(bodies: list[str]) -> set[int]:
+        out = set()
+        for b in bodies:
+            i = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b)
+            while i > 0:
+                out.add(i)
+                i = m.body_parentid[i]
+        return out
+
+    leg_chain = ancestors([f"{s}_{b}" for s in ("left", "right") for b in leg_parts])
     specs = []
     for side, chain in chains.items():
         wrist = tuple(j for j in roles.get("wrist", ()) if j.startswith(side))
+        arm_bodies = ancestors([f"{side}_{b}" for b in hand_parts]) - leg_chain
+        arm = tuple(
+            m.joint(j).name
+            for j in range(m.njnt)
+            if m.jnt_bodyid[j] in arm_bodies and m.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE
+        )
         specs.append(
             (
                 names.index(chain[0]),
@@ -579,6 +597,7 @@ def _hand_contact_specs(retargeter, terms: SolverTerms, roles: dict[str, tuple[s
                 geoms([f"{side}_{b}" for b in hand_parts]),
                 legs,
                 retargeter._resolve_joint_rows(wrist),
+                retargeter._resolve_joint_rows(arm),
             )
         )
     return tuple(specs)

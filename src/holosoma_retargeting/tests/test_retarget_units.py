@@ -14,7 +14,7 @@ from holosoma_retargeting.config_types.robot import RobotConfig
 from holosoma_retargeting.config_types.terms import SolverTerms, preset_terms
 from holosoma_retargeting.data_utils import amass_source, smpl_fk
 from holosoma_retargeting.src import stance_windows
-from holosoma_retargeting.src.interaction_mesh_retargeter import InteractionMeshRetargeter
+from holosoma_retargeting.src.interaction_mesh_retargeter import InteractionMeshRetargeter, actuated_joint_ids
 from holosoma_retargeting.src.limb_retarget import rescale_to_robot_limbs
 from holosoma_retargeting.src.source_angles import joint_angle_targets
 
@@ -210,7 +210,7 @@ def _hand_contact_stub():
     return SimpleNamespace(
         hand_contact_weight=1.0,
         hand_contact_range=(0.03, 0.05),
-        hand_contact_specs=((0, ((1, 2),), (10, 11), (20,), np.array([], dtype=int)),),
+        hand_contact_specs=((0, ((1, 2),), (10, 11), (20,), np.array([], dtype=int), np.array([], dtype=int)),),
     )
 
 
@@ -241,3 +241,13 @@ def test_a_pointed_foot_drops_its_heading_and_a_flat_one_keeps_it():
     yaw, scale = InteractionMeshRetargeter.foot_heading(fwd, (0.5, 0.8))
     np.testing.assert_allclose(yaw, [0.0, 0.0, 0.0, np.pi / 2], atol=1e-9)
     assert scale[0] == 1.0 and 0.0 < scale[1] < 1.0 and scale[2] == 0.0 and scale[3] == 1.0
+
+
+@pytest.mark.parametrize("free", ['<freejoint name="world_joint"/>', "<freejoint/>"])
+def test_a_named_free_joint_does_not_shift_the_joint_limits(free):
+    m = mujoco.MjModel.from_xml_string(
+        f"""<mujoco><compiler angle="radian"/><worldbody><body>{free}<geom size="0.1"/>
+        <body><joint name="a" range="-1 1"/><geom size="0.1"/><body><joint name="b" range="-2 2"/><geom size="0.1"/>
+        </body></body></body></worldbody></mujoco>"""
+    )
+    assert m.jnt_range[actuated_joint_ids(m), 1].tolist() == [1.0, 2.0]

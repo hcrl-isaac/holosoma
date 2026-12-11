@@ -60,6 +60,14 @@ from utils import (  # type: ignore[import-not-found,no-redef]  # noqa: E402
 from viser_utils import create_motion_control_sliders  # type: ignore[import-not-found,no-redef]  # noqa: E402
 
 
+def actuated_joint_ids(model: mujoco.MjModel) -> list[int]:
+    """Ids of every non-free joint, in model order.
+
+    A free joint is never actuated, named or not; counting a named one would shift every joint limit by a row.
+    """
+    return [i for i in range(model.njnt) if model.jnt_type[i] != mujoco.mjtJoint.mjJNT_FREE]
+
+
 class InteractionMeshRetargeter:
     """
     A class to perform kinematic retargeting from human motion to a robot,
@@ -230,8 +238,10 @@ class InteractionMeshRetargeter:
         self.leg_plane_triples: tuple[tuple[str, str, str], ...] = ()
         self.leg_plane_weight = 0.0
         # Hand-on-thigh contact, per hand: (hand keypoint, ((hip, knee) keypoints per thigh), hand geoms, leg
-        # geoms, wrist rows), active while the source hand lies within `hand_contact_range` of a thigh bone.
-        self.hand_contact_specs: tuple[tuple[int, tuple[tuple[int, int], ...], tuple, tuple, np.ndarray], ...] = ()
+        # geoms, wrist rows, arm rows), active while the source hand lies within `hand_contact_range` of a thigh bone.
+        self.hand_contact_specs: tuple[
+            tuple[int, tuple[tuple[int, int], ...], tuple, tuple, np.ndarray, np.ndarray], ...
+        ] = ()
         self.hand_contact_weight = 0.0
         self.hand_contact_range = (0.03, 0.05)
         self.hand_contact_wrist_relax = 0.0
@@ -273,15 +283,13 @@ class InteractionMeshRetargeter:
 
         # Create complete limits with floating base (-inf, inf) and actuated joint limits
         n_floating_base = 7
-        joint_names = [self.robot_model.joint(i).name for i in range(self.robot_model.njnt)]
-        actuated_joints = [(i, name) for i, name in enumerate(joint_names) if name]  # Filter out None names
-
+        actuated = actuated_joint_ids(self.robot_model)
         large_number = 1e6
         complete_lower_limits = np.concatenate(
-            [-large_number * np.ones(n_floating_base), self.robot_model.jnt_range[[i for i, _ in actuated_joints], 0]]
+            [-large_number * np.ones(n_floating_base), self.robot_model.jnt_range[actuated, 0]]
         )
         complete_upper_limits = np.concatenate(
-            [large_number * np.ones(n_floating_base), self.robot_model.jnt_range[[i for i, _ in actuated_joints], 1]]
+            [large_number * np.ones(n_floating_base), self.robot_model.jnt_range[actuated, 1]]
         )
 
         self.q_a_lb = complete_lower_limits[self.q_a_indices]
@@ -1193,7 +1201,11 @@ class InteractionMeshRetargeter:
             closest = self._closest_geom_pair(self.hand_contact_specs[k][2], self.hand_contact_specs[k][3])
             if closest is not None:
                 J_rel, phi = closest
-                gap = phi + J_rel[self.q_a_indices] @ dqa - self._self_collision_tolerance
+                # only the arm moves: a leg pulled toward the hand splays the stance
+                J_arm = np.zeros(len(self.q_a_indices))
+                rows = self.hand_contact_specs[k][5]
+                J_arm[rows] = J_rel[self.q_a_indices][rows]
+                gap = phi + J_arm @ dqa - self._self_collision_tolerance
                 hand_contact.append(level * cp.square(gap))
         if hand_contact:
             _add_term("hand_contact", self.hand_contact_weight * cp.sum(cp.hstack(hand_contact)))
@@ -1933,7 +1945,7 @@ class InteractionMeshRetargeter:
 
     def _hand_contact_level_of_pair(self, geom_a: int, geom_b: int, levels: np.ndarray) -> float:
         """Contact level of the hand in a hand-leg geom pair, or 0 for any other pair."""
-        for level, (_, _, hand_geoms, leg_geoms, _) in zip(levels, self.hand_contact_specs):
+        for level, (_, _, hand_geoms, leg_geoms, *_) in zip(levels, self.hand_contact_specs):
             if (geom_a in hand_geoms and geom_b in leg_geoms) or (geom_b in hand_geoms and geom_a in leg_geoms):
                 return float(level)
         return 0.0
