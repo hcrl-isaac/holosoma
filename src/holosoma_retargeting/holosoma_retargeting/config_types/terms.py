@@ -43,6 +43,10 @@ class SolverTerms:
     """Match the shoulder-elbow-wrist plane normal to the source (fades out for straight arms)."""
     leg_plane_weight: float = 0.0
     """Match the hip-knee-ankle plane normal to the source (fades out for straight legs)."""
+    pelvis_tilt_weight: float = 0.0
+    """Match the pelvis up axis (hips to spine) to the source's; yaw stays with the keypoints."""
+    pelvis_pitch_offset: float = 0.0
+    """Forward pitch (rad) from the source's hips-to-spine axis to the robot pelvis's up axis at the same posture."""
     foot_yaw_weight: float = 2.0
     """Steer each foot's heading to the source ankle->toe heading."""
     sole_weight: float = 5.0

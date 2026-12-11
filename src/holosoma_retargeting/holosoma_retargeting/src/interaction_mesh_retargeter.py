@@ -135,6 +135,11 @@ class InteractionMeshRetargeter:
         self.sole_height_seq: np.ndarray | None = None
         self.sole_height_weight = 0.0
         self.sole_planted_height = 0.03
+        # Source pelvis up axes (T, 3) and the robot body the hips hang from, since the hip and waist
+        # keypoints leave the pelvis free to tilt between them.
+        self.pelvis_up_seq: np.ndarray | None = None
+        self.pelvis_tilt_weight = 0.0
+        self.pelvis_body = ""
         self._sole_body_id_cache: dict[str, list[int]] = {}
         self._foot_geoms: frozenset[int] | None = None
         # Solver-frame centres (T, 3) of an object that does not scale with the human (NaN where absent),
@@ -1208,6 +1213,22 @@ class InteractionMeshRetargeter:
                             self.sole_height_weight * cp.square(cp.pos(Jp[2] @ dqa + (sole_now - target_height))),
                         )
 
+        # pelvis tilt: rotate the pelvis up axis toward the source's, with the residual projected off it to leave
+        # pelvis yaw to the keypoints
+        if self.pelvis_tilt_weight > 0 and self.pelvis_up_seq is not None and not init_t:
+            bid = self._body_id(self.pelvis_body)
+            if bid >= 0:
+                t = min(max(frame_idx, 0), len(self.pelvis_up_seq) - 1)
+                up_now = self._body_rot(q, bid)[:, 2]
+                target = np.asarray(self.pelvis_up_seq[t], dtype=np.float64)
+                axis = np.cross(up_now, target)
+                sin_a = float(np.linalg.norm(axis))
+                if sin_a > 1e-8:
+                    error = axis / sin_a * float(np.arctan2(sin_a, float(np.dot(up_now, target))))
+                    keep_tilt = np.eye(3) - np.outer(up_now, up_now)
+                    Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
+                    _add_term("pelvis_tilt", self.pelvis_tilt_weight * cp.sum_squares(keep_tilt @ (Jr @ dqa - error)))
+
         # foot heading: steer the foot body's forward axis (toward its toe sphere) to the source ankle->toe
         # heading, yaw only so it never fights the sole-normal term
         if self.foot_yaw_weight > 0 and self.foot_yaw_seq is not None and not init_t:
@@ -1537,6 +1558,7 @@ class InteractionMeshRetargeter:
             "foot_orient": self.foot_orient_weight > 0 and feet_missing,
             "sole_normal": self.sole_normal_weight > 0 and (feet_missing or soles_missing),
             "sole_height": self.sole_height_weight > 0 and (feet_missing or soles_missing),
+            "pelvis_tilt": self.pelvis_tilt_weight > 0 and self._body_id(self.pelvis_body) < 0,
             "arm_reg": self.arm_reg_weight > 0 and not self._arm_kps,
             "swing_ankle": self.swing_ankle_weight > 0 and any(not len(r) for r in self._ankle_rows.values()),
             "joint_angle": self.joint_angle_weight > 0 and bool(unresolved_hinges),

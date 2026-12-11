@@ -889,6 +889,25 @@ def main(cfg: RetargetingConfig) -> None:
         if not _legs:
             logger.warning("Leg-plane term is off: the %s source has no hip-knee-ankle chain", data_format)
 
+    if terms.pelvis_tilt_weight > 0:
+        _pk = ("Hips", "Spine", "LeftUpLeg", "RightUpLeg")
+        _hip_link = retargeter.laplacian_match_links.get("LeftUpLeg")
+        if all(n in retargeter.demo_joints for n in _pk) and _hip_link is not None:
+            _h, _s, _l, _r = (human_joints[:, retargeter.demo_joints.index(n)] for n in _pk)
+            _lat = _l - _r
+            _lat /= np.linalg.norm(_lat, axis=1, keepdims=True) + 1e-9
+            _up = _s - _h
+            _up -= (_up * _lat).sum(1, keepdims=True) * _lat
+            _up /= np.linalg.norm(_up, axis=1, keepdims=True) + 1e-9
+            _c = terms.pelvis_pitch_offset
+            retargeter.pelvis_up_seq = np.cos(_c) * _up + np.sin(_c) * np.cross(_lat, _up)
+            _bid = retargeter._body_id(_hip_link)
+            retargeter.pelvis_body = retargeter.robot_model.body(retargeter.robot_model.body_parentid[_bid]).name
+            retargeter.pelvis_tilt_weight = terms.pelvis_tilt_weight
+            logger.info("Pelvis-tilt term: w=%.1f on %s", terms.pelvis_tilt_weight, retargeter.pelvis_body)
+        else:
+            logger.warning("Pelvis-tilt term is off: the %s source has no hips-spine and hip keypoints", data_format)
+
     # shoulder pitch/roll can overshoot the source arm's angular rate on fast arm motion
     _shs = terms.shoulder_smooth
     if _shs > 0 and retargeter.q_a_init_idx == -7:
