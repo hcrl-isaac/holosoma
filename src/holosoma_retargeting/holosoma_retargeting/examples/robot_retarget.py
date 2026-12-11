@@ -542,6 +542,48 @@ def build_retargeter_kwargs_from_config(
     return kwargs
 
 
+def _hand_contact_specs(retargeter, terms: SolverTerms, roles: dict[str, tuple[str, ...]]) -> tuple:
+    """Per-hand keypoints, collision geoms and wrist rows for the hand-on-thigh contact term.
+
+    Returns:
+        One ``(hand kp, ((hip kp, knee kp), ...), hand geoms, leg geoms, wrist rows)`` per hand the source has.
+    """
+    names = list(retargeter.laplacian_match_links.keys())
+    m = retargeter.robot_model
+    # (hand, hip, knee) keypoint names per side, in the SMPL-H or the LAFAN1 naming
+    chains = {}
+    for side, a, b in (("left", "L", "Left"), ("right", "R", "Right")):
+        for chain in ((f"{a}_Wrist", f"{a}_Hip", f"{a}_Knee"), (f"{b}Hand", f"{b}UpLeg", f"{b}Leg")):
+            if all(n in names for n in chain):
+                chains[side] = chain
+                break
+    thighs = tuple((names.index(u), names.index(k)) for _, u, k in chains.values())
+
+    def geoms(side_bodies: list[str]) -> tuple[int, ...]:
+        ids = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b) for b in side_bodies}
+        missing = [b for b in side_bodies if mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b) < 0]
+        if missing:
+            raise ValueError(f"hand-contact bodies missing from the robot: {missing}")
+        return tuple(g for g in range(m.ngeom) if m.geom_bodyid[g] in ids and m.geom_contype[g])
+
+    hand_parts = [b.strip() for b in terms.hand_contact_hand_bodies.split(",") if b.strip()]
+    leg_parts = [b.strip() for b in terms.hand_contact_leg_bodies.split(",") if b.strip()]
+    legs = geoms([f"{s}_{b}" for s in ("left", "right") for b in leg_parts])
+    specs = []
+    for side, chain in chains.items():
+        wrist = tuple(j for j in roles.get("wrist", ()) if j.startswith(side))
+        specs.append(
+            (
+                names.index(chain[0]),
+                thighs,
+                geoms([f"{side}_{b}" for b in hand_parts]),
+                legs,
+                retargeter._resolve_joint_rows(wrist),
+            )
+        )
+    return tuple(specs)
+
+
 def initialize_robot_pose(
     task_type: TaskType,
     data_format: str,
@@ -904,6 +946,8 @@ def main(cfg: RetargetingConfig) -> None:
             _bid = retargeter._body_id(_hip_link)
             retargeter.pelvis_body = retargeter.robot_model.body(retargeter.robot_model.body_parentid[_bid]).name
             retargeter.pelvis_tilt_weight = terms.pelvis_tilt_weight
+            retargeter.pelvis_lat_seq = _lat
+            retargeter.pelvis_yaw_weight = terms.pelvis_yaw_weight
             logger.info("Pelvis-tilt term: w=%.1f on %s", terms.pelvis_tilt_weight, retargeter.pelvis_body)
         else:
             logger.warning("Pelvis-tilt term is off: the %s source has no hips-spine and hip keypoints", data_format)
@@ -924,6 +968,15 @@ def main(cfg: RetargetingConfig) -> None:
         retargeter.arm_branch_lookback = terms.arm_branch_lookback
         retargeter.arm_branch_weight = terms.arm_branch_weight
         logger.info("Arm-branch repair: %.0f deg on %d arms", terms.arm_branch_err, len(retargeter.arm_branch_pairs))
+
+    if terms.hand_contact_weight > 0:
+        retargeter.hand_contact_specs = _hand_contact_specs(retargeter, terms, JOINT_ROLES.get(robot, {}))
+        retargeter.hand_contact_weight = terms.hand_contact_weight
+        retargeter.hand_contact_range = terms.hand_contact_range
+        retargeter.hand_contact_wrist_relax = terms.hand_contact_wrist_relax
+        logger.info(
+            "Hand-contact term: w=%.1f on %d hands", terms.hand_contact_weight, len(retargeter.hand_contact_specs)
+        )
 
     # shoulder pitch/roll can overshoot the source arm's angular rate on fast arm motion
     _shs = terms.shoulder_smooth
@@ -1087,7 +1140,9 @@ def main(cfg: RetargetingConfig) -> None:
     _fyw = terms.foot_yaw_weight
     if _fyw > 0 and len(_ankles) == 2:
         _fwd = human_joints[:, _toe_idx] - human_joints[:, retargeter.ankle_kp_cols]
-        retargeter.foot_yaw_seq = np.arctan2(_fwd[..., 1], _fwd[..., 0])
+        retargeter.foot_yaw_seq, retargeter.foot_yaw_scale_seq = InteractionMeshRetargeter.foot_heading(
+            _fwd, terms.foot_yaw_fade
+        )
         retargeter.foot_yaw_weight = _fyw
         logger.info("Foot heading term: w=%.1f", _fyw)
     logger.info(

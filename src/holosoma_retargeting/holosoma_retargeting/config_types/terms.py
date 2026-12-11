@@ -47,14 +47,28 @@ class SolverTerms:
     """Match the pelvis up axis (hips to spine) to the source's; yaw stays with the keypoints."""
     pelvis_pitch_offset: float = 0.0
     """Forward pitch (rad) from the source's hips-to-spine axis to the robot pelvis's up axis at the same posture."""
+    pelvis_yaw_weight: float = 0.0
+    """Match the pelvis heading (hip-to-hip axis about the pelvis up axis) to the source's."""
     arm_branch_err: float = 0.0
     """Upper-arm direction error (deg) past which a stretch is re-solved onto another shoulder branch (0 = off)."""
     arm_branch_lookback: int = 15
     """Frames before the error onset that the re-solve rewinds to."""
     arm_branch_weight: float = 10.0
     """Weight of the shoulder-angle prior that steers the re-solve onto the new branch."""
+    hand_contact_weight: float = 0.0
+    """Pull a hand onto the thigh while the source hand rests on it (0 = off)."""
+    hand_contact_range: tuple[float, float] = (0.03, 0.05)
+    """Source hand-to-thigh-bone distances (m, scaled) where the pull is full and where it has faded to zero."""
+    hand_contact_wrist_relax: float = 0.9
+    """Fraction of the wrist posture cost lifted at full contact, so the wrist bends to lay the hand flat."""
+    hand_contact_hand_bodies: str = ""
+    """Comma-separated hand body names without the ``left_``/``right_`` prefix."""
+    hand_contact_leg_bodies: str = ""
+    """Comma-separated leg body names without the ``left_``/``right_`` prefix."""
     foot_yaw_weight: float = 2.0
     """Steer each foot's heading to the source ankle->toe heading."""
+    foot_yaw_fade: tuple[float, float] = (0.5, 0.8)
+    """Horizontal share of the source ankle->toe axis over which the heading term fades in."""
     sole_weight: float = 5.0
     """Match the sole plane orientation to the source."""
     sole_height_weight: float = 2000.0

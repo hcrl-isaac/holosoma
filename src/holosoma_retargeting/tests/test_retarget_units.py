@@ -203,3 +203,41 @@ def test_the_arm_seed_recovers_the_source_upper_arm_direction():
     assert stub._upper_arm_err(q, src, 0) > 35.0
     q[cols] = InteractionMeshRetargeter._arm_seed(stub, q, src, 0, cols, q[cols])
     assert stub._upper_arm_err(q, src, 0) < 8.0  # within 5 deg of the 3 deg grid's best
+
+
+def _hand_contact_stub():
+    # keypoints: 0 hand, 1 hip, 2 knee; one hand on one thigh, wrist rows unused here
+    return SimpleNamespace(
+        hand_contact_weight=1.0,
+        hand_contact_range=(0.03, 0.05),
+        hand_contact_specs=((0, ((1, 2),), (10, 11), (20,), np.array([], dtype=int)),),
+    )
+
+
+def test_hand_contact_is_full_on_the_thigh_and_fades_to_zero_off_it():
+    hip, knee = np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, 0.6])
+    gaps = (0.0, 0.03, 0.04, 0.05, 0.2)
+    src = np.stack([np.stack([knee + [0.0, d, 0.2], hip, knee]) for d in gaps])
+    levels = InteractionMeshRetargeter._hand_contact_levels(_hand_contact_stub(), src)
+    np.testing.assert_allclose(levels[:, 0], [1.0, 1.0, 0.5, 0.0, 0.0], atol=1e-9)
+
+
+def test_hand_contact_off_has_no_levels():
+    stub = _hand_contact_stub()
+    stub.hand_contact_weight = 0.0
+    assert InteractionMeshRetargeter._hand_contact_levels(stub, np.zeros((5, 3, 3))).size == 0
+
+
+def test_only_hand_leg_pairs_take_the_contact_level():
+    stub = _hand_contact_stub()
+    level = np.array([0.7])
+    assert InteractionMeshRetargeter._hand_contact_level_of_pair(stub, 11, 20, level) == 0.7
+    assert InteractionMeshRetargeter._hand_contact_level_of_pair(stub, 20, 10, level) == 0.7
+    assert InteractionMeshRetargeter._hand_contact_level_of_pair(stub, 10, 11, level) == 0.0
+
+
+def test_a_pointed_foot_drops_its_heading_and_a_flat_one_keeps_it():
+    fwd = np.array([[1.0, 0.0, 0.0], [0.65, 0.0, -0.76], [0.4, 0.0, -0.92], [0.0, 1.0, -0.1]])
+    yaw, scale = InteractionMeshRetargeter.foot_heading(fwd, (0.5, 0.8))
+    np.testing.assert_allclose(yaw, [0.0, 0.0, 0.0, np.pi / 2], atol=1e-9)
+    assert scale[0] == 1.0 and 0.0 < scale[1] < 1.0 and scale[2] == 0.0 and scale[3] == 1.0

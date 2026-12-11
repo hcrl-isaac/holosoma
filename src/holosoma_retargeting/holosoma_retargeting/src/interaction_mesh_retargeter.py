@@ -26,6 +26,14 @@ logger = logging.getLogger(__name__)
 # Substrings identifying arm keypoints in a joint mapping, across source formats.
 _ARM_KEYPOINT_PARTS = ("shoulder", "elbow", "wrist", "hand")
 
+
+def _point_segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """Distance from point ``p`` to segment ``a``-``b``."""
+    ab = b - a
+    t = float(np.clip(np.dot(p - a, ab) / max(float(np.dot(ab, ab)), 1e-12), 0.0, 1.0))
+    return float(np.linalg.norm(p - (a + t * ab)))
+
+
 # Foot points pushed out of the ball per side per frame. The deepest one drives the correction and the
 # rest pin the rotation the rigid foot would otherwise use to dodge it.
 BALL_CONTACT_POINTS = 6
@@ -138,6 +146,8 @@ class InteractionMeshRetargeter:
         # Source pelvis up axes (T, 3) and the robot body the hips hang from, since the hip and waist
         # keypoints leave the pelvis free to tilt between them.
         self.pelvis_up_seq: np.ndarray | None = None
+        self.pelvis_lat_seq: np.ndarray | None = None  # (T, 3) source right-to-left hip axis
+        self.pelvis_yaw_weight = 0.0
         self.pelvis_tilt_weight = 0.0
         self.pelvis_body = ""
         # Upper-arm branch repair: an arm leaving a shoulder singularity can exit on a branch that later pins a
@@ -180,6 +190,7 @@ class InteractionMeshRetargeter:
         # sole's yaw to a 0.13 m lever, so the robot foot's own forward axis is steered to it.
         self.foot_yaw_seq: np.ndarray | None = None
         self.foot_yaw_weight = 0.0
+        self.foot_yaw_scale_seq: np.ndarray | None = None  # (T, 2) per-frame fade of the heading term
         self.toe_kp_indices: list[int] | None = (
             None  # positions of the toe keypoints in the joint mapping (ground anchoring)
         )
@@ -218,6 +229,13 @@ class InteractionMeshRetargeter:
         self.arm_plane_weight = 0.0
         self.leg_plane_triples: tuple[tuple[str, str, str], ...] = ()
         self.leg_plane_weight = 0.0
+        # Hand-on-thigh contact, per hand: (hand keypoint, ((hip, knee) keypoints per thigh), hand geoms, leg
+        # geoms, wrist rows), active while the source hand lies within `hand_contact_range` of a thigh bone.
+        self.hand_contact_specs: tuple[tuple[int, tuple[tuple[int, int], ...], tuple, tuple, np.ndarray], ...] = ()
+        self.hand_contact_weight = 0.0
+        self.hand_contact_range = (0.03, 0.05)
+        self.hand_contact_wrist_relax = 0.0
+        self._hand_contact_seq = np.zeros((0, 0))
         # Tolerance for foot sticking constraints in x, y.
         self.foot_sticking_tolerance = foot_sticking_tolerance
         self.stick_tol_seq: np.ndarray | None = None  # optional (T, 2) per-frame [left, right] sticking band, metres
@@ -654,6 +672,8 @@ class InteractionMeshRetargeter:
         Returns:
             tuple: (retargeted_motions, obj_pts_demo_list, obj_pts_list, tetrahedra)
         """
+        # contact is read off the source before the limb rescale, which moves the hands off the thighs
+        self._hand_contact_seq = self._hand_contact_levels(human_joint_motions[:, self.smplh_mapped_joint_indices])
         human_joint_motions = self._apply_limb_retarget(human_joint_motions)
         self._warn_inert_terms()
         self._check_velocity_map()
@@ -1070,6 +1090,11 @@ class InteractionMeshRetargeter:
         # overlapping while foot sticking or the trust region forbids the separating step.
         Js_sc, phis_sc = self._compute_self_collision_constraints(frame_idx)
         sc_slacks, sc_soft = [], []
+        contact_levels = (
+            self._hand_contact_seq[min(frame_idx, len(self._hand_contact_seq) - 1)]
+            if len(self._hand_contact_seq)
+            else self._hand_contact_seq
+        )
         for key, phi in phis_sc.items():
             Ja_n_full = Js_sc[key]
             Ja_n = Ja_n_full[self.q_a_indices]
@@ -1080,7 +1105,10 @@ class InteractionMeshRetargeter:
             # smooth repulsion inside `margin`: the pair is pushed apart as it approaches, so the
             # separation is anticipated over frames rather than paid at contact
             if self.self_collision_margin > 0:
-                sc_soft.append(cp.square(cp.pos(self.self_collision_margin - (phi + Ja_n @ dqa))))
+                # a hand resting on a leg must not be pushed off it, so its repulsion fades with the contact
+                fade = 1.0 - self._hand_contact_level_of_pair(key[1], key[2], contact_levels)
+                if fade > 0:
+                    sc_soft.append(fade * cp.square(cp.pos(self.self_collision_margin - (phi + Ja_n @ dqa))))
 
         # Joint limits constraints (actuated)
         if self.activate_joint_limits:
@@ -1155,7 +1183,20 @@ class InteractionMeshRetargeter:
                 _add_term("nominal", w_nominal_tracking * cp.sum_squares(z))
 
         # Q_diag cost
-        Qd = np.asarray(self.Q_diag, dtype=float).reshape(-1)
+        Qd = np.array(self.Q_diag, dtype=float).reshape(-1)
+        hand_contact = []
+        for k, level in enumerate(contact_levels):
+            if level <= 0:
+                continue
+            # the wrist posture cost holds the hand straight, which would keep it from lying on the thigh
+            Qd[self.hand_contact_specs[k][4]] *= 1.0 - self.hand_contact_wrist_relax * level
+            closest = self._closest_geom_pair(self.hand_contact_specs[k][2], self.hand_contact_specs[k][3])
+            if closest is not None:
+                J_rel, phi = closest
+                gap = phi + J_rel[self.q_a_indices] @ dqa - self._self_collision_tolerance
+                hand_contact.append(level * cp.square(gap))
+        if hand_contact:
+            _add_term("hand_contact", self.hand_contact_weight * cp.sum(cp.hstack(hand_contact)))
         _add_term("posture_Qd", cp.sum_squares(cp.multiply(np.sqrt(Qd), dqa + q_a_n_last)))
         if self.twist_prior_seq is not None and self.twist_rows is not None:
             _t = min(frame_idx, len(self.twist_prior_seq) - 1)
@@ -1253,6 +1294,21 @@ class InteractionMeshRetargeter:
                     Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
                     _add_term("pelvis_tilt", self.pelvis_tilt_weight * cp.sum_squares(keep_tilt @ (Jr @ dqa - error)))
 
+        # pelvis heading: the waist yaw lets the torso keypoints hold while the pelvis swings, so turn the
+        # pelvis's left axis about its up axis onto the source's hip-to-hip axis
+        if self.pelvis_yaw_weight > 0 and self.pelvis_lat_seq is not None and not init_t:
+            bid = self._body_id(self.pelvis_body)
+            if bid >= 0:
+                t = min(max(frame_idx, 0), len(self.pelvis_lat_seq) - 1)
+                rot = self._body_rot(q, bid)
+                up_now, lat_now = rot[:, 2], rot[:, 1]
+                target = np.asarray(self.pelvis_lat_seq[t], dtype=np.float64)
+                target = target - np.dot(target, up_now) * up_now
+                if np.linalg.norm(target) > 1e-6:
+                    err = float(np.arctan2(np.dot(np.cross(lat_now, target), up_now), np.dot(lat_now, target)))
+                    Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
+                    _add_term("pelvis_yaw", self.pelvis_yaw_weight * cp.square(up_now @ Jr @ dqa - err))
+
         # arm branch prior: steers a re-solved arm through a shoulder singularity onto the branch it needs later
         for rows, target, w_p in self.arm_prior.get(frame_idx, ()):
             _add_term("arm_branch", w_p * cp.sum_squares(dqa[rows] + q_a_n_last[rows] - target))
@@ -1271,7 +1327,10 @@ class InteractionMeshRetargeter:
                 err = float(self.foot_yaw_seq[t, k]) - float(np.arctan2(fwd[1], fwd[0]))
                 err = float(np.arctan2(np.sin(err), np.cos(err)))
                 Jr = self._calc_rot_jacobian(bid)[:, self.q_a_indices]
-                _add_term("foot_yaw", self.foot_yaw_weight * cp.square(Jr[2] @ dqa - err))
+                w_f = self.foot_yaw_weight
+                if self.foot_yaw_scale_seq is not None:
+                    w_f *= float(self.foot_yaw_scale_seq[t, k])
+                _add_term("foot_yaw", w_f * cp.square(Jr[2] @ dqa - err))
 
         # Limb planes: a limb's twist is unobserved by positions, so match the shoulder-elbow-wrist and
         # hip-knee-ankle plane normals to the source's (relative shape only, no joint target).
@@ -1713,6 +1772,23 @@ class InteractionMeshRetargeter:
         if frozen:
             raise RuntimeError(f"qdot -> qvel map leaves {len(frozen)} joints frozen, e.g. {frozen[:3]}")
 
+    @staticmethod
+    def foot_heading(fwd: np.ndarray, fade: tuple[float, float]) -> tuple[np.ndarray, np.ndarray]:
+        """Heading of each ankle->toe axis and the heading term's fade-in by its horizontal share.
+
+        A foot pointed down has no stable heading: its source yaw jumps tens of degrees per frame.
+
+        Args:
+            fwd: (..., 3) ankle->toe vectors.
+            fade: horizontal share at which the term starts and reaches full weight.
+
+        Returns:
+            Heading (rad about +z) and weight scale in [0, 1], both of shape ``fwd.shape[:-1]``.
+        """
+        share = np.linalg.norm(fwd[..., :2], axis=-1) / np.maximum(np.linalg.norm(fwd, axis=-1), 1e-9)
+        scale = np.clip((share - fade[0]) / max(fade[1] - fade[0], 1e-9), 0.0, 1.0) ** 2
+        return np.arctan2(fwd[..., 1], fwd[..., 0]), scale
+
     def _warn_inert_terms(self) -> None:
         """Log each positive-weight term whose bodies, keypoints or joints this robot and source lack."""
         links = self.task_constants.SOLE_LINKS
@@ -1833,6 +1909,53 @@ class InteractionMeshRetargeter:
             if start <= frame_idx <= end:
                 return (x, y, z if z is not None else float(self.foot_lock.z_floor))
         return None
+
+    def _hand_contact_levels(self, src_kps: np.ndarray) -> np.ndarray:
+        """Per-frame, per-hand contact level: 1 inside the near end of ``hand_contact_range``, 0 past the far end.
+
+        Args:
+            src_kps: ``(T, K, 3)`` scaled source keypoints in joint-mapping order, before the limb rescale.
+
+        Returns:
+            ``(T, len(hand_contact_specs))`` levels in [0, 1], or ``(0, 0)`` when the term is off.
+        """
+        if self.hand_contact_weight <= 0 or not self.hand_contact_specs:
+            return np.zeros((0, 0))
+        near, far = self.hand_contact_range
+        levels = np.zeros((len(src_kps), len(self.hand_contact_specs)))
+        for t, pts in enumerate(src_kps):
+            for k, (i_hand, thighs, *_) in enumerate(self.hand_contact_specs):
+                d = min(_point_segment_distance(pts[i_hand], pts[a], pts[b]) for a, b in thighs)
+                levels[t, k] = float(np.clip((far - d) / (far - near), 0.0, 1.0))
+        n_on = (levels > 0).any(axis=1).sum()
+        logger.info("Hand-contact: a source hand rests on a thigh in %d of %d frames", n_on, len(levels))
+        return levels
+
+    def _hand_contact_level_of_pair(self, geom_a: int, geom_b: int, levels: np.ndarray) -> float:
+        """Contact level of the hand in a hand-leg geom pair, or 0 for any other pair."""
+        for level, (_, _, hand_geoms, leg_geoms, _) in zip(levels, self.hand_contact_specs):
+            if (geom_a in hand_geoms and geom_b in leg_geoms) or (geom_b in hand_geoms and geom_a in leg_geoms):
+                return float(level)
+        return 0.0
+
+    def _closest_geom_pair(self, geoms_a: tuple, geoms_b: tuple, threshold: float = 0.3):
+        """Relative normal Jacobian (1 x nv) and signed distance of the closest pair across two geom sets.
+
+        Returns:
+            ``(J, phi)``, or None when no pair is within ``threshold``.
+        """
+        m, d = self.robot_model, self.robot_data
+        best, fromto = None, np.zeros(6)
+        for ga in geoms_a:
+            for gb in geoms_b:
+                fromto[:] = 0.0
+                dist = mujoco.mj_geomDistance(m, d, ga, gb, threshold, fromto)
+                if dist < threshold and (best is None or dist < best[0]):
+                    best = (dist, ga, gb, fromto.copy())
+        if best is None:
+            return None
+        dist, ga, gb, ft = best
+        return self._compute_jacobian_for_contact_relative(m.geom(ga), m.geom(gb), "", "", ft, dist), float(dist)
 
     def _compute_self_collision_constraints(self, frame_idx: int):
         """Compute Jacobians and distances for self-collision body pairs.

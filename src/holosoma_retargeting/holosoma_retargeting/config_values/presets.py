@@ -22,9 +22,12 @@ _T1_COMMON = {
     "joint_smooth": 2.0,
 }
 
-# a source hand resting on the hip lands inside the T2's wider hips, so forearms and hands collide with the torso
+_T2_LEG = ("hip_yaw_link", "knee_pitch_link", "ankle_roll_link")
+
+# a source hand resting on the hip lands inside the T2's wider hips, so forearms and hands collide with the torso;
+# legs that cross in the source pass through each other at thigh and shank unless every segment pair collides
 _T2_SELF_COLLISION = ",".join(
-    ["left_ankle_roll_link:right_ankle_roll_link"]
+    [f"left_{a}:right_{b}" for a in _T2_LEG for b in _T2_LEG]
     + [
         f"{side}_{hand}:{body}"
         for side in ("left", "right")
@@ -48,16 +51,18 @@ PRESETS: dict[str, dict] = {
         body_contact_gain=1.5,
     ),
     # the T1 keypoint route on the T2 with wrist posture, hands kept off the torso, capped hip yaw and extension,
-    # each leg's bend plane and the pelvis tilt matched to the source, and wrong-branch shoulders re-solved
+    # each leg's bend plane and the pelvis tilt and heading matched to the source, and wrong-branch shoulders re-solved
     "t2_keypoint": dict(
         _T1_COMMON,
         self_collision=_T2_SELF_COLLISION,
+        self_collision_margin=0.02,
         wrist_cost=0.5,
         hip_yaw_cap=1.4,
         hip_extension_cap=1.3,
         leg_plane_weight=10.0,
         pelvis_tilt_weight=20.0,
         pelvis_pitch_offset=0.51,
+        pelvis_yaw_weight=20.0,
         arm_branch_err=35.0,
         keypoint_weight=50.0,
         joint_angle_weight=20.0,
