@@ -32,6 +32,7 @@ def retarget(
     box: BoxCfg | None = None,
     plan: PlanCfg | None = None,
     grasp_from: str = "robot",
+    sim_timestep: float = 0.001,
 ) -> tuple[Reference, Rollout, dict]:
     """Run the MPC over a window of a clip.
 
@@ -47,6 +48,7 @@ def retarget(
         grasp_from: ``robot`` reads which box face each palm holds and when from the retarget's palms, ``source``
             from the source hands it keeps.
         simulate: Control MuJoCo, so the result is a simulated motion, not the solver's own model.
+        sim_timestep: MuJoCo step (s); a finer step keeps fast limbs from gaining momentum through integration error.
 
     Returns:
         The reference, the rollout and its audit.
@@ -72,7 +74,7 @@ def retarget(
         contacts = BoxContacts(
             rc, plant, box, ref.box, cfg.friction_margin * cfg.palm_friction_margin, cfg.palm_barrier
         )
-    sim = MujocoPlant(rc, plant, friction, box) if simulate else None
+    sim = MujocoPlant(rc, plant, friction, box, timestep=sim_timestep) if simulate else None
     target = plan_clip(rc, plant, edges, ref, cfg, contacts, plan).ref if plan else ref
     soles = [f for e in rc.contact_frames() for f in e]
     roll = CafeMpc(rc, plant, edges, cfg, contacts).run(target, soles, steps, sim=sim)
