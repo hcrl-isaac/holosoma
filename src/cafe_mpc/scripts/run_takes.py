@@ -4,7 +4,8 @@ Each fall is recorded; the motion from TRIM_S before the fall to the restart is 
 begins RESTART_S after the fall at the reference state. Valid spans are what clips may later be cut from.
 
 Args: out dir, workers, takes file (one take per line), kinematic dir (<take>.npz).
-Env: CFG_SET (MpcCfg overrides, JSON), TRIM_S (1.0), RESTART_S (0.5), MIN_SEG_S (2.0).
+Env: CFG_SET (MpcCfg overrides, JSON), TRIM_S (1.0), RESTART_S (0.5), MIN_SEG_S (2.0),
+KIN_WAIT (1 waits for each <take>.npz to appear, for a kinematic dir still being filled).
 """
 
 import dataclasses
@@ -22,6 +23,7 @@ CFG = json.loads(os.environ.get("CFG_SET", "{}"))
 TRIM_S = float(os.environ.get("TRIM_S", "1.0"))
 RESTART_S = float(os.environ.get("RESTART_S", "0.5"))
 MIN_SEG_S = float(os.environ.get("MIN_SEG_S", "2.0"))
+KIN_WAIT = os.environ.get("KIN_WAIT", "0") == "1"
 
 
 def job(a):
@@ -34,6 +36,8 @@ def job(a):
 
     cfg = dataclasses.replace(MpcCfg(), **CFG)
     clip = kin / f"{take}.npz"
+    while KIN_WAIT and not clip.exists():
+        time.sleep(60)
     z = np.load(clip)
     total = (len(z["qpos"]) - 1) / float(z["fps"])
     t, segs, falls = 0.0, [], []
