@@ -4,12 +4,13 @@ Each segment becomes csv/<take>__s<start_ms>.csv; clips of CLIP_S seconds are cu
 into clips/<take>__c<k>.csv, skipping any remainder shorter than MIN_CLIP_S. Segments that end in a fall have already
 been trimmed by run_takes.py, so clips never span a fall.
 
-Every clip is gated for dynamic feasibility: joint speeds within SPEED_TOL x the URDF limits, and in each flight phase
-(no floor contact for at least FLIGHT_STEPS steps) linear momentum plus m g t and angular momentum about the CoM
-drifting less than FLIGHT_NS. Failing clips go to clips_failed/; clips/gate.csv lists every clip's measures.
+Every clip is gated for dynamic feasibility: joint speeds within SPEED_TOL x the URDF limits, and in each flight
+phase (nothing within GROUND_MARGIN of the floor for at least FLIGHT_STEPS steps) linear momentum plus m g t and
+angular momentum about the CoM drifting less than FLIGHT_NS. Failing clips go to clips_failed/; clips/gate.csv lists
+every clip's measures.
 
 Args: out dir (the run_takes.py out dir). Env: CLIP_S (10), MIN_CLIP_S (5), HEADER_CSV (a bundle csv for column order),
-SPEED_TOL (1.0), FLIGHT_NS (2.0), FLIGHT_STEPS (3).
+SPEED_TOL (1.0), FLIGHT_NS (2.0), FLIGHT_STEPS (3), GROUND_MARGIN (0.003 m).
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ HZ = 50
 SPEED_TOL = float(os.environ.get("SPEED_TOL", "1.0"))
 FLIGHT_NS = float(os.environ.get("FLIGHT_NS", "2.0"))
 FLIGHT_STEPS = int(os.environ.get("FLIGHT_STEPS", "3"))
+GROUND_MARGIN = float(os.environ.get("GROUND_MARGIN", "0.003"))
 
 
 def step_measures(sim: MujocoPlant, limit: np.ndarray, s: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -76,6 +78,8 @@ if __name__ == "__main__":
     (out / "clips").mkdir(exist_ok=True)
     (out / "clips_failed").mkdir(exist_ok=True)
     sim = MujocoPlant(ROBOTS["t2"], plant, 0.7)
+    # A sample 5 ms apart can miss a touch that rests at zero penetration; count near-contact as contact.
+    sim.model.geom_margin[sim._ground] = GROUND_MARGIN
     rows = ["clip,start_s,seconds,max_speed_ratio,overspeed_frac,flight_s,max_flight_drift_ns,pass"]
     for pkl in sorted((out / "roll").glob("*.pkl")):
         take, k = pkl.stem, 0
