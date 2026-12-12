@@ -9,12 +9,13 @@ limits (the simulated peak, which includes millisecond impact spikes, is reporte
 phase (nothing within GROUND_MARGIN of the floor for at least FLIGHT_STEPS steps) linear momentum plus m g t and
 angular momentum about the CoM drifting less than FLIGHT_NS. Clips whose reference lies on the floor (pelvis below
 LIE_Z) fail too, since the planner has no back or trunk contacts, and so do clips whose 95th-percentile mean joint
-error against the reference exceeds JOINT_ERR_DEG. Failing clips go to clips_failed/; clips/gate.csv
+error against the reference exceeds JOINT_ERR_DEG, or that hold some joint at its torque limit for more than
+TORQUE_SAT_FRAC of their steps (the robot falling behind the motion). Failing clips go to clips_failed/; clips/gate.csv
 lists every clip's measures, with tracking errors against the reference.
 
 Args: out dir (the run_takes.py out dir). Env: CLIP_S (10), MIN_CLIP_S (5), HEADER_CSV (a bundle csv for column order),
 SPEED_TOL (1.0), FLIGHT_NS (2.0), FLIGHT_STEPS (3), GROUND_MARGIN (0.003 m), KIN_DIR (<out>/../kin), LIE_Z (0.12 m),
-JOINT_ERR_DEG (17).
+JOINT_ERR_DEG (17), TORQUE_SAT_FRAC (0.05).
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ GROUND_MARGIN = float(os.environ.get("GROUND_MARGIN", "0.003"))
 LIE_Z = float(os.environ.get("LIE_Z", "0.12"))
 # in the 15.8-17.8 deg gap of the T2 LAFAN1 clips' errors
 JOINT_ERR_DEG = float(os.environ.get("JOINT_ERR_DEG", "17"))
+# no gap in the T2 LAFAN1 clips' fractions (p90 0.05); sprint clips above it look strained on video
+TORQUE_SAT_FRAC = float(os.environ.get("TORQUE_SAT_FRAC", "0.05"))
 
 
 def step_measures(sim: MujocoPlant, limit: np.ndarray, s: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -91,7 +94,7 @@ if __name__ == "__main__":
     kin_dir = Path(os.environ.get("KIN_DIR") or out.parent / "kin")
     rows = [
         "clip,start_s,seconds,max_speed_ratio,sim_max_speed_ratio,sim_overspeed_frac,flight_s,max_flight_drift_ns,"
-        "base_xy_err_max_m,joint_err_p95_deg,ref_lying_s,pass"
+        "base_xy_err_max_m,joint_err_p95_deg,torque_sat_frac,ref_lying_s,pass"
     ]
     for pkl in sorted((out / "roll").glob("*.pkl")):
         take, k = pkl.stem, 0
@@ -111,6 +114,7 @@ if __name__ == "__main__":
             xy_err = np.linalg.norm(full[:, :2] - ref[at, :2], axis=1)
             joint_err = np.degrees(np.abs(full[:, 7:] - ref[at, 7:]).mean(1))
             lying = ref[at, 2] < LIE_Z
+            sat = (np.abs(np.asarray(s["u"])) > 0.999 * plant.effort_limit).any(1)
             save = {"delimiter": ",", "header": ",".join(header), "comments": "", "fmt": "%.6f"}
             np.savetxt(out / "csv" / f"{take}__s{round(s['start_s'] * 1000):07d}.csv", q, **save)
             n = round(CLIP_S * HZ)
@@ -120,14 +124,16 @@ if __name__ == "__main__":
                     r, dr, lie = ratio[span], drift[span], lying[span]
                     r50 = speed50[a : a + n].max()
                     err = np.percentile(joint_err[span], 95)
+                    held = sat[span].mean() if sat[span].size else 0.0
                     ok = r50 <= SPEED_TOL and dr.max() < FLIGHT_NS and not lie.any() and err <= JOINT_ERR_DEG
+                    ok = ok and held <= TORQUE_SAT_FRAC
                     name = f"{take}__c{k:02d}"
                     np.savetxt(out / ("clips" if ok else "clips_failed") / f"{name}.csv", q[a : a + n], **save)
                     start = s["start_s"] + a / HZ
                     rows.append(
                         f"{name},{start:.2f},{len(r) * s['dt']:.2f},{r50:.3f},{r.max():.3f},"
                         f"{(r > SPEED_TOL).mean():.4f},{(dr > 0).sum() * s['dt']:.2f},{dr.max():.3f},"
-                        f"{xy_err[span].max():.3f},{err:.2f},"
+                        f"{xy_err[span].max():.3f},{err:.2f},{held:.4f},"
                         f"{lie.sum() * s['dt']:.2f},{int(ok)}"
                     )
                     k += 1
