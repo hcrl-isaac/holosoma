@@ -51,6 +51,9 @@ class RobotCfg:
     fist_points: tuple[tuple[float, float, float], ...] = ()
     """Four points just inside the left fist's end face, in its ``hand_link``, taken as two edges of two; the right
     fist mirrors y."""
+    rest_edges: dict[str, tuple[tuple[str, tuple[float, float, float]], ...]] = field(default_factory=dict)
+    """Edges the planner can rest on besides soles and fists, as two (link, point) each that touch the floor together,
+    points 5 mm inside the surface; a ``{s}`` link gives a left edge and a right one mirrored in y."""
     heel: tuple[int, int] = (1, 2)
     toe: tuple[int, int] = (3, 4)
 
@@ -68,20 +71,38 @@ class RobotCfg:
             return []
         return [[f"{side}_fist_{k}", f"{side}_fist_{k + 1}"] for side in ("left", "right") for k in (0, 2)]
 
+    def rest_points(self) -> list[tuple[str, str, np.ndarray]]:
+        """(frame, link, point) of every fist and rest-edge frame, in contact-frame order."""
+        out = []
+        for side in ("left", "right") if self.fist_points else ():
+            for k, point in enumerate(self.fist_points):
+                out.append((f"{side}_fist_{k}", self.hand_link.format(s=side), _mirror(point, side)))
+        for name, edge in self.rest_edges.items():
+            sided = any("{s}" in link for link, _ in edge)
+            for side in ("left", "right") if sided else ("left",):
+                for k, (link, point) in enumerate(edge):
+                    frame = f"{side}_{name}_{k}" if sided else f"{name}_{k}"
+                    out.append((frame, link.format(s=side), _mirror(point, side)))
+        return out
+
     def contact_frames(self) -> list[list[str]]:
-        """Every edge the planner can stand on: the soles, then the fists."""
-        return self.sole_frames() + self.fist_frames()
+        """Every edge the planner can stand on: the soles, the fists, then the rest edges."""
+        extra = [f for f, _, _ in self.rest_points()]
+        return self.sole_frames() + [extra[k : k + 2] for k in range(0, len(extra), 2)]
+
+
+def _mirror(point: tuple[float, float, float], side: str) -> np.ndarray:
+    return np.array(point) * [1, 1 if side == "left" else -1, 1]
 
 
 def pin_model(cfg: RobotCfg) -> pin.Model:
-    """The robot's URDF as a floating-base Pinocchio model, with its fist contact frames added."""
+    """The robot's URDF as a floating-base Pinocchio model, with its fist and rest-edge contact frames added."""
     model = pin.buildModelFromUrdf(str(cfg.urdf), pin.JointModelFreeFlyer())
-    for side in ("left", "right") if cfg.fist_points else ():
-        parent = model.getFrameId(cfg.hand_link.format(s=side))
+    for name, link, point in cfg.rest_points():
+        parent = model.getFrameId(link)
         frame = model.frames[parent]
-        for k, point in enumerate(cfg.fist_points):
-            placement = frame.placement * pin.SE3(np.eye(3), np.array(point) * [1, 1 if side == "left" else -1, 1])
-            model.addFrame(pin.Frame(f"{side}_fist_{k}", frame.parentJoint, parent, placement, pin.FrameType.OP_FRAME))
+        placement = frame.placement * pin.SE3(np.eye(3), point)
+        model.addFrame(pin.Frame(name, frame.parentJoint, parent, placement, pin.FrameType.OP_FRAME))
     return model
 
 
@@ -179,6 +200,18 @@ ROBOTS: dict[str, RobotCfg] = {
         ),
         self_cross_pairs=(("foot", "shin"),),
         self_radius={"foot": 0.025},
+        # kneecaps and buttocks, where the LAFAN1 retargets kneel and sit; each edge is a pair across the body part,
+        # since a pair along a limb would pin its far end to the floor as well
+        rest_edges={
+            "kneecap": (
+                ("{s}_knee_pitch_link", (0.063, -0.015, 0.002)),
+                ("{s}_knee_pitch_link", (0.063, 0.025, 0.002)),
+            ),
+            "seat": (
+                ("left_hip_pitch_link", (-0.053, 0.06, -0.034)),
+                ("right_hip_pitch_link", (-0.053, -0.06, -0.034)),
+            ),
+        },
     ),
 }
 
@@ -294,11 +327,8 @@ def make_plant(
     plant.armature = per_joint(names, cfg.armature, 0.0)
     plant.effort_limit = per_joint(names, cfg.effort, plant.effort_limit)
     floor = np.array([0.0, 0.0, SOLE_RADIUS])
-    for side in ("left", "right") if cfg.fist_points else ():
-        for k, point in enumerate(cfg.fist_points):
-            plant.add_frame(
-                f"{side}_fist_{k}", cfg.hand_link.format(s=side), np.array(point) * [1, 1 if side == "left" else -1, 1]
-            )
+    for name, link, point in cfg.rest_points():
+        plant.add_frame(name, link, point)
     edges = [[plant.add_contact(f, point2=floor, friction=friction) for f in edge] for edge in cfg.contact_frames()]
     for frame in [f for edge in cfg.contact_frames() for f in edge] + list(cfg.palms):
         plant.add_point(frame)

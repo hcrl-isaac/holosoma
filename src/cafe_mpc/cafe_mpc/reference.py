@@ -10,6 +10,7 @@ import numpy as np
 import pinocchio as pin
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
+from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.transform import Rotation, RotationSpline
 
 from cafe_mpc.robots import SOLE_RADIUS, RobotCfg, pin_model
@@ -31,6 +32,8 @@ class ContactCfg:
     """Vertical force (body weights) the center of mass needs above which some edge must be planted."""
     support_height: float = 0.06
     """Height (m) up to which the lowest edge is planted to supply it, however fast the retarget slides it."""
+    brace_margin: float = 0.03
+    """How far (m) inside the planted edges the center of mass must be in floor work before no more are planted."""
     min_time: float = 0.08
     """Shortest stance or swing (s) of an edge; shorter ones merge into their surroundings."""
     drag: float = 0.1
@@ -117,6 +120,35 @@ def load_hands(path: Path) -> np.ndarray:
     if joints.shape[1] != 52:
         raise ValueError(f"{path} has {joints.shape[1]} source joints, not the 52 of SMPL-H with hands")
     return np.stack([joints[:, list(idx)].mean(1) for idx in SOURCE_PALMS], axis=1)
+
+
+def _inside(points: np.ndarray, at: np.ndarray, margin: float) -> bool:
+    """Whether ``at`` lies at least ``margin`` inside the convex hull of the 2D ``points``."""
+    if len(points) < 3:
+        return False
+    try:
+        eq = ConvexHull(points).equations
+    except QhullError:
+        return False
+    return bool((eq[:, :2] @ at + eq[:, 2] <= -margin).all())
+
+
+def _brace(
+    planted: np.ndarray, points: np.ndarray, height: np.ndarray, com: np.ndarray, n_paired: int, contact: ContactCfg
+) -> None:
+    """In floor work, plant the lowest free edges until the center of mass is over what is planted.
+
+    Args:
+        planted: (T, E) flags, changed in place.
+        points: (T, E, 2, 3) edge points; height: (T, E) edge heights (m); com: (T, 3).
+        n_paired: Edges that are soles or fists; the rest are rest edges, whose nearness to the floor marks floor work.
+    """
+    for t in np.flatnonzero((height[:, n_paired:] < contact.support_height).any(1)):
+        while not _inside(points[t, planted[t], :, :2].reshape(-1, 2), com[t, :2], contact.brace_margin):
+            free = np.flatnonzero(~planted[t] & (height[t] < contact.support_height))
+            if not len(free):
+                break
+            planted[t, free[np.argmin(height[t, free])]] = True
 
 
 def _debounce(flag: np.ndarray, length: int) -> np.ndarray:
@@ -229,13 +261,25 @@ def make_reference(
     vel = np.gradient(points[:, : 2 * n_edges].reshape(len(q), n_edges, 2, 3).mean(2), dt, axis=0)
     planted = (height < contact.height) & (np.linalg.norm(vel, axis=2) < contact.speed)
     hovering = (height < contact.flat_height) & (np.abs(vel[..., 2]) < contact.flat_speed)
-    planted |= hovering & planted[:, np.arange(n_edges) ^ 1]
+    # a sole or fist edge hovering by its planted partner (heel by toe) is down too; rest edges have no partner
+    n_paired = len(cfg.sole_frames()) + len(cfg.fist_frames())
+    partner = np.r_[np.arange(n_paired) ^ 1, np.arange(n_paired, n_edges)]
+    planted |= hovering & planted[:, partner] & (partner != np.arange(n_edges))
     lift = 1 + gaussian_filter1d(np.gradient(np.gradient(com[:, 2], dt), dt), 0.02 / dt) / 9.81
     # only soles stand in for missing support; a fist must be down on its own
     soles = height[:, :4]
     lowest = soles.min(1, keepdims=True)
     unsupported = ~planted.any(1, keepdims=True) & (lift[:, None] > contact.support)
     planted[:, :4] |= unsupported & (lowest < contact.support_height) & (soles < lowest + 0.01)
+    _brace(planted, points[:, : 2 * n_edges].reshape(len(q), n_edges, 2, 3), height, com, n_paired, contact)
     planted = np.stack([_debounce(p, round(contact.min_time / dt)) for p in planted.T], axis=1)
+    # two planted edges on one link pin it in five directions over a lever of centimeters, which the solver cannot meet
+    link = {f: lk for f, lk, _ in cfg.rest_points()}
+    owner = [link.get(e[0], e[0]) + link.get(e[1], e[1]) for e in cfg.contact_frames()]
+    for t in np.flatnonzero(planted[:, n_paired:].sum(1) > 1):
+        for o in {owner[e] for e in range(n_paired, n_edges)}:
+            same = [e for e in range(n_paired, n_edges) if owner[e] == o and planted[t, e]]
+            for e in sorted(same, key=lambda e: height[t, e])[1:]:
+                planted[t, e] = False
     _add_steps(planted, points, com, dt, contact)
     return Reference(dt, q, v, a, points, planted)

@@ -66,6 +66,8 @@ class MpcCfg:
     planted_sole: float = 5.0
     """Replaces ``sole`` while a corner is planted, where the retarget may slide and the plant may not."""
     palm: float = 50.0
+    rest_point: float = 50.0
+    """Replaces ``sole`` for rest-edge points (knees, seat) while they are not planted."""
     landing: float = 1000.0
     touch: float = 10.0
     """On the speed of every contact point just before it closes."""
@@ -171,6 +173,11 @@ class CafeMpc:
         self.model.armature[6:] = plant.armature
         self.data = self.model.createData()
         self.n_contacts = sum(map(len, edges)) + (box.count if box else 0)
+        n_points = sum(map(len, edges))
+        n_held = 2 * (len(robot.sole_frames()) + len(robot.fist_frames()))
+        self._free_weight = np.where(np.arange(n_points) < n_held, cfg.sole, cfg.rest_point)
+        # the forces a rollout reports, as MujocoPlant reports them: sole corners, then the box's contacts
+        self._reported = np.r_[np.arange(2 * len(robot.sole_frames())), np.arange(n_points, self.n_contacts)]
 
     def _active(self, planted: np.ndarray) -> list[int]:
         return [c for e, on in zip(self.edges, planted) if on for c in e]
@@ -253,7 +260,8 @@ class CafeMpc:
             s.active, s.closing, s.open = s.active + active, s.closing + closing, s.open + opened
         s.q_ref, s.v_ref, s.u_ref = self.q_ref[i], ref.v[i], np.zeros(self.plant.nu)
         s.point_ref = ref.points[i].T
-        s.point_weight = np.r_[np.where(np.repeat(planted, 2), cfg.planted_sole, cfg.sole), np.full(2, cfg.palm)]
+        free = np.where(np.repeat(planted, 2), cfg.planted_sole, self._free_weight)
+        s.point_weight = np.r_[free, np.full(2, cfg.palm)]
         return s
 
     def _tail(self, start: int) -> list[Stage]:
@@ -388,7 +396,7 @@ class CafeMpc:
         _, lam = self.plant.forward(x[: self.plant.nq], x[self.plant.nq :], u, stage.active)
         force = np.zeros((self.n_contacts, 3))
         force[stage.active] = lam.reshape(-1, 3)
-        return self.solver.eval(stage, stages[k + 1], x, u, False)["xnext"], u, force
+        return self.solver.eval(stage, stages[k + 1], x, u, False)["xnext"], u, force[self._reported]
 
     def run(
         self,
