@@ -5,7 +5,8 @@ begins RESTART_S after the fall at the reference state. Valid spans are what cli
 
 Args: out dir, workers, takes file (one take per line), kinematic dir (<take>.npz).
 Env: CFG_SET (MpcCfg overrides, JSON), TRIM_S (1.0), RESTART_S (0.5), MIN_SEG_S (2.0),
-SIM_TS (MuJoCo step, 0.001), KIN_WAIT (1 waits for each <take>.npz to appear, for a kinematic dir still being filled).
+SIM_TS (MuJoCo step, 0.001), PLAN_DT (whole-take plan step, 0 = the MPC step),
+KIN_WAIT (1 waits for each <take>.npz to appear, for a kinematic dir still being filled).
 """
 
 import dataclasses
@@ -25,6 +26,7 @@ RESTART_S = float(os.environ.get("RESTART_S", "0.5"))
 MIN_SEG_S = float(os.environ.get("MIN_SEG_S", "2.0"))
 KIN_WAIT = os.environ.get("KIN_WAIT", "0") == "1"
 SIM_TS = float(os.environ.get("SIM_TS", "0.001"))
+PLAN_DT = float(os.environ.get("PLAN_DT", "0"))
 
 
 def job(a):
@@ -45,7 +47,9 @@ def job(a):
     t0 = time.time()
     while total - t > MIN_SEG_S:
         try:
-            ref, roll, m = retarget("t2", clip, t, 0, cfg, plan=PlanCfg(from_rest=False), sim_timestep=SIM_TS)
+            ref, roll, m = retarget(
+                "t2", clip, t, 0, cfg, plan=PlanCfg(from_rest=False, dt=PLAN_DT), sim_timestep=SIM_TS
+            )
         except Exception as e:
             falls.append({"at_s": t, "error": repr(e)[:300]})
             t += RESTART_S

@@ -31,6 +31,8 @@ class PlanCfg:
     """Augmented-Lagrangian penalty that makes the friction cones hard after the barrier passes; 0 skips it."""
     cone_rounds: int = 0
     """Multiplier updates, each followed by a solve from the last result."""
+    dt: float = 0.0
+    """Plan step (s), resampled to the MPC step afterwards; 0 plans at the MPC step. Bounds memory on long takes."""
 
 
 @dataclass

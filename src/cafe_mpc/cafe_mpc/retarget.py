@@ -75,7 +75,18 @@ def retarget(
             rc, plant, box, ref.box, cfg.friction_margin * cfg.palm_friction_margin, cfg.palm_barrier
         )
     sim = MujocoPlant(rc, plant, friction, box, timestep=sim_timestep) if simulate else None
-    target = plan_clip(rc, plant, edges, ref, cfg, contacts, plan).ref if plan else ref
+    target = ref
+    if plan and plan.dt > cfg.dt:
+        assert not box, "a coarser plan step is not supported with a box"
+        coarse = make_reference(qpos[window], fps, rc, plan.dt, (plant.lower, plant.upper))
+        q = plan_clip(rc, plant, edges, coarse, dataclasses.replace(cfg, dt=plan.dt), None, plan).ref.q.copy()
+        q[:, 7:] = np.clip(q[:, 7:], plant.lower, plant.upper)  # the plan's joint limits are soft
+        fine = make_reference(q, 1 / plan.dt, rc, cfg.dt, (plant.lower, plant.upper), smooth=0.0)
+        n = min(len(fine), len(ref))
+        # the contact schedule stays the source's, read at the MPC step
+        target = Reference(ref.dt, fine.q[:n], fine.v[:n], fine.a[:n], fine.points[:n], ref.planted[:n])
+    elif plan:
+        target = plan_clip(rc, plant, edges, ref, cfg, contacts, plan).ref
     soles = [f for e in rc.contact_frames() for f in e]
     roll = CafeMpc(rc, plant, edges, cfg, contacts).run(target, soles, steps, sim=sim)
     return ref, roll, audit(rc, plant, ref, roll, friction, box)
