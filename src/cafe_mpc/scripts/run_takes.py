@@ -52,7 +52,16 @@ def job(a):
             continue
         d = m["diverged_at_s"]
         n = len(roll.q) if d is None else max(0, round((d - TRIM_S) / ref.dt))
-        segs.append({"start_s": t, "q": np.asarray(roll.q)[:n], "u": np.asarray(roll.u)[:n], "dt": ref.dt, "audit": m})
+        segs.append(
+            {
+                "start_s": t,
+                "q": np.asarray(roll.q)[:n],
+                "v": np.asarray(roll.v)[:n],
+                "u": np.asarray(roll.u)[:n],
+                "dt": ref.dt,
+                "audit": m,
+            }
+        )
         if d is None:
             break
         falls.append({"at_s": t + d, "segment_start_s": t})
