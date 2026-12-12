@@ -14,7 +14,8 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("compliance", &ContactParams::compliance)
       .def_readwrite("internal", &ContactParams::internal)
       .def_readwrite("damping", &ContactParams::damping)
-      .def_readwrite("stiffness", &ContactParams::stiffness);
+      .def_readwrite("stiffness", &ContactParams::stiffness)
+      .def_readwrite("unilateral", &ContactParams::unilateral);
 
   py::class_<Plant, std::shared_ptr<Plant>>(m, "Plant")
       .def(py::init<const std::string &, double, const Vec3 &>(),
@@ -105,7 +106,11 @@ PYBIND11_MODULE(_core, m) {
              const std::vector<int> &active) {
             Workspace w(p);
             forward(p, w, q, v, u, active);
-            return py::make_tuple(w.a, w.lambda);
+            Vec lambda = Vec::Zero(3 * active.size());
+            for (size_t i = 0; i < active.size(); ++i)
+              if (w.slot[i] >= 0)
+                lambda.segment<3>(3 * i) = w.lambda.segment<3>(3 * w.slot[i]);
+            return py::make_tuple(w.a, lambda);
           },
           "Joint acceleration and stacked world contact forces.")
       .def("centroidal", [](const Plant &p, const Vec &q, const Vec &v) {
@@ -134,7 +139,8 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("point_ref", &Stage::point_ref)
       .def_readwrite("point_weight", &Stage::point_weight)
       .def_readwrite("c_ref", &Stage::c_ref)
-      .def_readwrite("contact_pos", &Stage::contact_pos);
+      .def_readwrite("contact_pos", &Stage::contact_pos)
+      .def_readwrite("cone_mult", &Stage::cone_mult);
 
   py::class_<Barrier>(m, "Barrier")
       .def(py::init(
@@ -163,7 +169,8 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("centroidal_friction", &Weights::centroidal_friction)
       .def_readwrite("min_force", &Weights::min_force)
       .def_readwrite("self_contact", &Weights::self_contact)
-      .def_readwrite("self_margin", &Weights::self_margin);
+      .def_readwrite("self_margin", &Weights::self_margin)
+      .def_readwrite("cone_rho", &Weights::cone_rho);
 
   py::class_<Options>(m, "Options")
       .def(py::init<>())
@@ -193,9 +200,11 @@ PYBIND11_MODULE(_core, m) {
             return std::make_unique<Solver>(p, w, o);
           }))
       .def_readwrite("options", &Solver::options)
+      .def_readwrite("weights", &Solver::weights)
       .def_readonly("mass", &Solver::mass)
       .def("solve", &Solver::solve, py::call_guard<py::gil_scoped_release>(),
            py::arg("stages"), py::arg("x0"), py::arg("xs"), py::arg("us"))
+      .def("cone", &Solver::cone, py::arg("stage"), py::arg("x"), py::arg("u"))
       .def("integrate", &Solver::integrate)
       .def("difference", &Solver::difference)
       .def(

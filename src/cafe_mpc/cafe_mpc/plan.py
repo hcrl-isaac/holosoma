@@ -25,9 +25,12 @@ class PlanCfg:
     )
     """``MpcCfg.friction_barrier`` and ``min_force`` of each pass, softest first."""
     iters: int = 80
-    from_rest: bool = True
-    """Start the plan at rest, as a clip that begins standing does; a window cut mid-motion starts at the reference's
-    velocity instead."""
+    from_rest: bool = False
+    """Start the plan at rest rather than at the reference's velocity."""
+    cone_rho: float = 0.0
+    """Augmented-Lagrangian penalty that makes the friction cones hard after the barrier passes; 0 skips it."""
+    cone_rounds: int = 0
+    """Multiplier updates, each followed by a solve from the last result."""
 
 
 @dataclass
@@ -40,6 +43,10 @@ class Plan:
     gap: float
     """Summed dynamics error left in the plan; large means the solver stopped early."""
     converged: bool
+    cone_violation: list[float] | None = None
+    """Worst friction-cone row before each multiplier update, as a fraction of body weight (negative is outside)."""
+    cone_mult: list[np.ndarray] | None = None
+    """Each step's settled multipliers, 5 x active contacts."""
 
 
 def plan_clip(
@@ -85,6 +92,23 @@ def plan_clip(
         result = mpc.solver.solve(mpc.whole, xs[0], xs, us)
         xs, us = list(result.xs), list(result.us)
 
+    worst, mults = [], None
+    if plan.cone_rho > 0 and plan.cone_rounds > 0:
+        w = mpc.solver.weights
+        w.cone_rho = plan.cone_rho
+        mpc.solver.weights = w
+        for _ in range(plan.cone_rounds):
+            zs = [mpc.solver.cone(mpc.whole[i], xs[i], us[i]) for i in range(n - 1)]
+            worst.append(min((float(z.min()) for z in zs if z.size), default=0.0))
+            for i, z in enumerate(zs):
+                mu = mpc.whole[i].cone_mult if mpc.whole[i].cone_mult.shape == z.shape else np.zeros_like(z)
+                mpc.whole[i].cone_mult = np.maximum(0.0, mu - plan.cone_rho * z)
+            result = mpc.solver.solve(mpc.whole, xs[0], xs, us)
+            xs, us = list(result.xs), list(result.us)
+        zs = [mpc.solver.cone(mpc.whole[i], xs[i], us[i]) for i in range(n - 1)]
+        worst.append(min((float(z.min()) for z in zs if z.size), default=0.0))
+        mults = [np.array(s.cone_mult) for s in mpc.whole]
+
     x = np.array(xs)
     q, v = x[:, : plant.nq], x[:, plant.nq :]
     frames = [mpc.model.getFrameId(f) for f in (*soles, *robot.palms)]
@@ -93,4 +117,4 @@ def plan_clip(
         pin.framesForwardKinematics(mpc.model, mpc.data, q[i, : mpc.model.nq])
         points[i] = [mpc.data.oMf[f].translation for f in frames]
     planned = replace(ref, q=q, v=v, a=np.gradient(v, ref.dt, axis=0), points=points)
-    return Plan(planned, np.array(us), result.gap, result.converged)
+    return Plan(planned, np.array(us), result.gap, result.converged, worst or None, mults)

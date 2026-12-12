@@ -24,6 +24,7 @@ struct Stage {
   Vec point_weight;         // per tracked point, on top of Weights::point
   Vec c_ref;                // centroidal (9)
   Mat contact_pos;          // 3 x active, world, where centroidal forces act
+  Mat cone_mult; // 5 x active, friction-cone multipliers; empty reads as zero
 };
 
 struct Barrier {
@@ -45,6 +46,7 @@ struct Weights {
   double min_force = 0.0;    // per closed contact, as a fraction of body weight
   double self_contact = 0.0; // quadratic, on how far a sphere pair is inside
   double self_margin = 0.0;  // m, the gap at which it starts
+  double cone_rho = 0.0; // friction-cone augmented-Lagrangian penalty; 0 off
 };
 
 struct Options {
@@ -80,6 +82,10 @@ public:
   };
   void eval(Workspace &w, const Stage &s, const Stage *next, const Vec &x,
             const Vec &u, Node &n, bool diff) const;
+
+  // Friction-cone rows (5 x active) of a whole-body stage's solved forces,
+  // positive inside the cone. Not thread-safe.
+  Mat cone(const Stage &s, const Vec &x, const Vec &u);
 
   int nx(const Stage &s) const;
   int ndx(const Stage &s) const;

@@ -126,6 +126,13 @@ ROBOTS: dict[str, RobotCfg] = {
         xml=MODELS / "t2/t2_31dof.xml",
         palms=("left_palm_link", "right_palm_link"),
         palm_links=("left_wrist_roll_link", "right_wrist_roll_link"),
+        hand_link="{s}_wrist_roll_link",
+        fist_points=(
+            (0.001, 0.0704, -0.0151),
+            (0.0935, 0.1073, -0.0145),
+            (0.0335, 0.2088, -0.0184),
+            (-0.033, 0.2013, -0.0163),
+        ),
         # heel of the palm, then the tips of the thumb, index and pinky
         grip_points=(
             (0.001, 0.0704, -0.0201),

@@ -42,6 +42,12 @@ Eigen::Matrix<double, 5, 3> pyramid(double friction) {
   return c;
 }
 
+double cone_multiplier(const Stage &s, int row, size_t contact) {
+  return s.cone_mult.cols() > static_cast<Eigen::Index>(contact)
+             ? s.cone_mult(row, static_cast<Eigen::Index>(contact))
+             : 0.0;
+}
+
 } // namespace
 
 Solver::Solver(std::shared_ptr<const Plant> p, Weights w, Options o)
@@ -121,14 +127,20 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
       n.Fu << dq.rightCols(nu), dv.rightCols(nu);
     }
 
-    // friction, on forces the dynamics just solved for
-    if (weights.friction.eps > 0) {
+    // friction, on forces the dynamics just solved for: a relaxed barrier, and
+    // an augmented Lagrangian that makes the cone hard as its multipliers
+    // settle
+    if (weights.friction.eps > 0 || weights.cone_rho > 0) {
       Mat Jl(3, nv), Jw;
       for (size_t i = 0; i < s.active.size(); ++i) {
+        // a released contact carries no force, which its cone allows
+        const int row = w.slot[i];
+        if (row < 0)
+          continue;
         const Contact &c = p.contacts[s.active[i]];
         const double scale =
             1.0 / (c.force_scale > 0 ? c.force_scale : mass * kGravity);
-        const Vec3 f = w.lambda.segment<3>(3 * i);
+        const Vec3 f = w.lambda.segment<3>(3 * row);
         const Mat3 R =
             c.joint2 ? Mat3(w.data.oMi[c.joint2].rotation() * c.rot2) : c.rot2;
         const Eigen::Matrix<double, 5, 3> cone =
@@ -137,14 +149,23 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
         z[0] -= weights.min_force;
         Eigen::Matrix<double, 5, Eigen::Dynamic> dz;
         if (diff) {
-          dz = cone * w.dl.middleRows(3 * i, 3);
+          dz = cone * w.dl.middleRows(3 * row, 3);
           if (c.joint2) {
             point_jacobian(p, w, c.joint2, c.point2, Jl, &Jw);
             dz.leftCols(nv) += cone * skew(f) * Jw;
           }
         }
         for (int r = 0; r < 5; ++r) {
-          auto b = relaxed_barrier(z[r], weights.friction);
+          BarrierValue b{0, 0, 0};
+          if (weights.friction.eps > 0)
+            b = relaxed_barrier(z[r], weights.friction);
+          if (weights.cone_rho > 0) {
+            const double rho = weights.cone_rho;
+            const double mu = cone_multiplier(s, r, i), t = mu - rho * z[r];
+            b.b += (std::max(t, 0.0) * std::max(t, 0.0) - mu * mu) / (2 * rho);
+            if (t > 0)
+              b.db -= t, b.ddb += rho;
+          }
           b.b *= c.barrier, b.db *= c.barrier, b.ddb *= c.barrier;
           n.cost += dt * b.b;
           if (!diff)
@@ -438,6 +459,27 @@ void Solver::eval_centroidal(const Stage &s, bool last, const Vec &x,
           dt * b.ddb * cone.row(r).transpose() * cone.row(r);
     }
   }
+}
+
+Mat Solver::cone(const Stage &s, const Vec &x, const Vec &u) {
+  const Plant &p = *plant;
+  Workspace &w = *work_[0];
+  forward(p, w, x.head(p.nq()), x.tail(p.nv()), u, s.active);
+  Mat z = Mat::Zero(5, s.active.size());
+  for (size_t i = 0; i < s.active.size(); ++i) {
+    const int row = w.slot[i];
+    if (row < 0)
+      continue;
+    const Contact &c = p.contacts[s.active[i]];
+    const double scale =
+        1.0 / (c.force_scale > 0 ? c.force_scale : mass * kGravity);
+    const Mat3 R =
+        c.joint2 ? Mat3(w.data.oMi[c.joint2].rotation() * c.rot2) : c.rot2;
+    z.col(i) = scale * pyramid(c.friction) * R.transpose() *
+               w.lambda.segment<3>(3 * row);
+    z(0, i) -= weights.min_force;
+  }
+  return z;
 }
 
 void Solver::eval(Workspace &w, const Stage &s, const Stage *next, const Vec &x,

@@ -53,6 +53,7 @@ struct ContactParams {
                             // body, which no motion determines
   double damping = 20.0;    // 1/s, on the relative point velocity
   double stiffness = 100.0; // 1/s^2, on the gap along the contact normal
+  bool unilateral = false;  // release closed contacts that would have to pull
 };
 
 class Plant {
@@ -105,13 +106,15 @@ struct Workspace {
   Mat M, J, MinvJt, A, dtau_dq, dtau_dv, dtau_da;
   Vec a, lambda;
   Eigen::LLT<Mat> lltM, lltA;
-  std::vector<int> active;
+  std::vector<int> active; // contacts closed after releases
+  std::vector<int>
+      slot; // per requested contact, its row in active; -1 released
   std::vector<ContactGroup> groups;
   Mat da, dl; // filled by forward_diff, over (q, v, u)
 };
 
-// Acceleration w.a and contact forces w.lambda (world axes, on body 1) with the
-// contacts in `active` closed.
+// Acceleration w.a and contact forces w.lambda (world axes, on body 1, one per
+// w.active) with the contacts in `active` closed; w.slot maps between the two.
 void forward(const Plant &plant, Workspace &w, const Vec &q, const Vec &v,
              const Vec &u, const std::vector<int> &active);
 

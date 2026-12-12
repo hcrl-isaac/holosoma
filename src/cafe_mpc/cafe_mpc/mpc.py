@@ -44,6 +44,8 @@ class MpcCfg:
     """Bounds on that delay, in whole-body steps."""
     early_steps: int = 8
     """An edge already on the floor this many steps or fewer before its landing counts as landed; 0 disables."""
+    tip_height: float = 0.0
+    """Height (m) above which one corner of a planted, landed sole edge is planned as lifted; 0 disables."""
     first_iters: int = 60
     iters: int = 3
     threads: int = 8
@@ -54,6 +56,12 @@ class MpcCfg:
     base_vel: float = 2.0
     joint_vel: float = 0.05
     torque: float = 0.5
+    torque_smooth: float = 0.0
+    ff_interp: bool = False
+    """Ramp the feedforward torque linearly to the next stage's within each step, instead of holding it."""
+    plan_blend: int = 0
+    """Steps over which a new plan's feedforward fades in from the previous plan's."""
+    """On each torque's distance from the last plan's at the same time, normalized like ``torque``."""
     sole: float = 500.0
     planted_sole: float = 5.0
     """Replaces ``sole`` while a corner is planted, where the retarget may slide and the plant may not."""
@@ -92,6 +100,9 @@ class MpcCfg:
     joint_barrier: tuple[float, float] = (0.05, 0.01)
     joint_vel_barrier: tuple[float, float] = (0.02, 0.05)
     friction_barrier: tuple[float, float] = (0.02, 0.01)
+    cone_rho: float = 0.0
+    """Augmented-Lagrangian penalty on the friction cones; each replan updates the multipliers of the stages it
+    solved, so a stage's cone is near hard by the time it executes. 0 leaves only the barrier."""
     clearance_barrier: tuple[float, float] = (0.01, 0.001)
     palm_clearance_barrier: tuple[float, float] = (1e-4, 0.001)
     """Far weaker than the soles', which would hold open hands centimeters off the box against ``palm``."""
@@ -132,7 +143,7 @@ class CafeMpc:
             + ([np.full(3, cfg.box_pos), np.full(3, cfg.box_rot)] if box else [])
         )
         w.v = np.concatenate([np.full(6, cfg.base_vel), np.full(plant.nu, cfg.joint_vel), np.full(extra, cfg.box_vel)])
-        w.u = np.full(plant.nu, cfg.torque)
+        w.u = np.full(plant.nu, cfg.torque + cfg.torque_smooth)
         w.point = np.ones(3)
         w.landing, w.grasp = cfg.landing, cfg.grasp
         w.min_force, w.touch = cfg.min_force, cfg.touch
@@ -143,6 +154,7 @@ class CafeMpc:
         w.joint = Barrier(*cfg.joint_barrier)
         w.joint_vel = Barrier(*cfg.joint_vel_barrier)
         w.friction = Barrier(*cfg.friction_barrier)
+        w.cone_rho = cfg.cone_rho
         w.clearance = Barrier(*cfg.clearance_barrier)
         w.palm_clearance = Barrier(*cfg.palm_clearance_barrier)
         w.centroidal_friction = Barrier(*cfg.tail_friction_barrier)
@@ -265,7 +277,14 @@ class CafeMpc:
         """The schedule from step ``i`` on, corrected for soles that land late or early; None if none do."""
         cfg, last = self.cfg, len(self.ref) - 1
         pin.framesForwardKinematics(self.model, self.data, x[: self.model.nq])
-        z = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]).reshape(-1, 2).min(1) - SOLE_RADIUS
+        corner = np.array([self.data.oMf[f].translation[2] for f in self._sole_ids]) - SOLE_RADIUS
+        z = corner.reshape(-1, 2).min(1)
+        self._tipped = {}
+        if cfg.tip_height > 0:
+            for e in np.flatnonzero(self.ref.planted[min(i, last)][: len(z)] & (z <= cfg.late_height)):
+                for c, h in zip(self.edges[e], corner[2 * e : 2 * e + 2]):
+                    if h > cfg.tip_height:
+                        self._tipped[c] = int(np.clip(np.ceil(h / cfg.late_speed / cfg.dt), *cfg.late_steps))
         ahead = np.minimum(np.arange(i, i + cfg.whole_body_steps + 1), last)
         planted = self.ref.planted[ahead].copy()
         late = planted[0] & (z > cfg.late_height)
@@ -293,6 +312,12 @@ class CafeMpc:
                 if j in late:
                     stages[k] = self._whole_body_stage(j, track=track)
         planted = self._measured_schedule(i, x)
+        for steps in self._tipped.values():
+            for k, j in enumerate(ahead):
+                if k > steps or j > last:
+                    break
+                if stages[k] is self.whole[j]:
+                    stages[k] = self._whole_body_stage(j, track=track)
         if planted is not None:
             before = np.vstack([planted[:1], planted[:-1]])
             for k, j in enumerate(ahead):
@@ -301,6 +326,18 @@ class CafeMpc:
                     changed |= (before[k] != self.ref.planted[j - 1]).any()
                 if changed and j <= last:
                     stages[k] = self._whole_body_stage(j, (planted[k], before[k]), track=track)
+        for c, steps in self._tipped.items():
+            for k, j in enumerate(ahead):
+                if k > steps or j > last:
+                    break
+                s = stages[k]
+                if c not in s.active:
+                    continue
+                if k < steps:
+                    s.active, s.open = [a for a in s.active if a != c], s.open + [c]
+                    s.closing = [a for a in s.closing if a != c]
+                elif c not in s.closing:
+                    s.closing = s.closing + [c]
         if self.cfg.tail_steps:
             return stages[:-1] + self._tail(i + self.cfg.whole_body_steps)
         end = self._whole_body_stage(min(i + self.cfg.whole_body_steps, last))
@@ -323,16 +360,28 @@ class CafeMpc:
             us = [o if s.active == t.active else u for u, o, s, t in zip(us, old_u, stages, tail)]
         return xs, us
 
-    def _execute(self, res: Result, stages: list[Stage], k: int, x: np.ndarray, sim: MujocoPlant | None):
+    def _ff(self, us, k: int, s: float) -> np.ndarray:
+        if self.cfg.ff_interp and k + 1 < len(us):
+            return (1 - s) * us[k] + s * us[k + 1]
+        return us[k]
+
+    def _execute(self, res: Result, stages: list[Stage], k: int, x: np.ndarray, sim: MujocoPlant | None, old=None):
         """Apply step ``k`` of a plan with its feedback; returns the next state, the torque and the sole forces."""
         plan, stage = res.xs, stages[k]
         offset = self.solver.difference
         if sim:
             gain = self.pd if self.cfg.pd_frequency > 0 else res.K[k]
             ahead = offset(stage, plan[k], plan[k + 1])
-            u, force = sim.step(
-                self.cfg.dt, lambda s, now: res.us[k] + gain @ (offset(stage, plan[k], now) - s * ahead)
-            )
+            blend = self.cfg.plan_blend
+
+            def ff(s):
+                u = self._ff(res.us, k, s)
+                if old is not None and blend > 0 and k + s < blend:
+                    w = 1 - (k + s) / blend
+                    u = u + w * (self._ff(old, k, s) - u)
+                return u
+
+            u, force = sim.step(self.cfg.dt, lambda s, now: ff(s) + gain @ (offset(stage, plan[k], now) - s * ahead))
             return sim.state(), u, force
         u = res.us[k] + res.K[k] @ offset(stage, plan[k], x)
         u = np.clip(u, -self.plant.effort_limit, self.plant.effort_limit)
@@ -367,13 +416,18 @@ class CafeMpc:
         xs = [self.guess(k)[0] for k in range(n_wb + 1)]
         us = [self.guess(k)[1] for k in range(n_wb)]
         states, controls, forces = [x], [], []
-        last = None
+        last, old_us = None, None
         if sim:
             sim.reset(x[:nq], x[nq:])
         out = Rollout(*(np.empty(0),) * 4)
         steps = min(steps or len(ref) - 1, len(ref) - 1)
         for i in range(0, steps, cfg.replan):
             stages = self._horizon(i, x)
+            if cfg.torque_smooth > 0:
+                # torque*|u|^2 + smooth*|u - last|^2 is one quadratic around a shrunk copy of the last plan
+                share = cfg.torque_smooth / (cfg.torque + cfg.torque_smooth)
+                for k in range(n_wb):
+                    stages[k].u_ref = share * us[k]
             # the projection stage holds the whole-body state the tail starts from
             guess_x, guess_u = list(xs), list(us)
             if cfg.tail_steps:
@@ -392,18 +446,24 @@ class CafeMpc:
             out.iters.append(res.iters)
             out.gaps.append(res.gap)
             for k in range(min(cfg.replan, steps - i)):
-                x, u, force = self._execute(res, stages, k, x, sim)
+                x, u, force = self._execute(res, stages, k, x, sim, old_us)
                 states.append(x)
                 controls.append(u)
                 forces.append(force)
             if not np.isfinite(x).all() or np.linalg.norm(x[:3] - ref.q[len(states) - 1, :3]) > max_drift:
                 out.diverged_at = i
                 break
+            if cfg.cone_rho > 0:
+                for k in range(n_wb):
+                    z = self.solver.cone(stages[k], res.xs[k], res.us[k])
+                    mu = stages[k].cone_mult if stages[k].cone_mult.shape == z.shape else np.zeros_like(z)
+                    stages[k].cone_mult = np.maximum(0.0, mu - cfg.cone_rho * z)
             last = (stages[n_wb:], res.xs[n_wb + 1 :], res.us[n_wb:])
             # shift the plan; the steps it lacks start from the reference
             r = cfg.replan
             xs = res.xs[r : n_wb + 1] + [self.guess(i + n_wb + 1 + k)[0] for k in range(r)]
             us = res.us[r:n_wb] + [self.guess(i + n_wb + k)[1] for k in range(r)]
+            old_us = res.us[r:]
         path = np.array(states)
         out.q, out.v, out.u, out.force = path[:, :nq], path[:, nq:], np.array(controls), np.array(forces)
         return out

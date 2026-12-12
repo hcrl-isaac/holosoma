@@ -1,4 +1,5 @@
 #include "plant.hpp"
+#include <algorithm>
 
 #include <stdexcept>
 
@@ -285,34 +286,61 @@ void forward(const Plant &plant, Workspace &w, const Vec &q, const Vec &v,
   const auto &m = plant.model;
   auto &d = w.data;
   w.active = active;
-  const int nc = static_cast<int>(active.size());
+  w.slot.resize(active.size());
+  for (size_t i = 0; i < active.size(); ++i)
+    w.slot[i] = static_cast<int>(i);
 
   mass_matrix(plant, w, q);
   Vec tau = -pin::nonLinearEffects(m, d, q, v);
   tau.segment(6, plant.nu()) += u;
   tau -= m.damping.cwiseProduct(v);
-  w.a = w.lltM.solve(tau);
-  w.lambda.setZero(3 * nc);
-  w.J.setZero(3 * nc, m.nv);
-  if (nc == 0)
-    return;
-
-  pin::forwardKinematics(m, d, q, v, Vec::Zero(m.nv));
-  pin::computeJointJacobians(m, d);
-  stack_jacobian(plant, w);
-  factor_contacts(plant, w);
-  Vec rhs = w.J * w.a;
-  for (int i = 0; i < nc; ++i) {
-    const Contact &c = plant.contacts[active[i]];
-    const PointKin k1 = point_kin(d, c.joint1, c.point1),
-                   k2 = point_kin(d, c.joint2, c.point2);
-    const Vec3 n = world_normal(c, d);
-    rhs.segment<3>(3 * i) +=
-        k1.acc - k2.acc + plant.params.damping * (k1.vel - k2.vel) +
-        plant.params.stiffness * n.dot(k1.pos - k2.pos) * n;
+  const Vec free = w.lltM.solve(tau);
+  if (!active.empty()) {
+    pin::forwardKinematics(m, d, q, v, Vec::Zero(m.nv));
+    pin::computeJointJacobians(m, d);
   }
-  w.lambda = -w.lltA.solve(rhs);
-  w.a += w.MinvJt * w.lambda;
+  // a released contact is one that would have to pull; the rest are solved
+  // again without it, until every closed contact pushes
+  for (size_t pass = 0; pass <= active.size(); ++pass) {
+    const int nc = static_cast<int>(w.active.size());
+    w.a = free;
+    w.lambda.setZero(3 * nc);
+    w.J.setZero(3 * nc, m.nv);
+    if (nc == 0)
+      break;
+    stack_jacobian(plant, w);
+    factor_contacts(plant, w);
+    Vec rhs = w.J * w.a;
+    for (int i = 0; i < nc; ++i) {
+      const Contact &c = plant.contacts[w.active[i]];
+      const PointKin k1 = point_kin(d, c.joint1, c.point1),
+                     k2 = point_kin(d, c.joint2, c.point2);
+      const Vec3 n = world_normal(c, d);
+      rhs.segment<3>(3 * i) +=
+          k1.acc - k2.acc + plant.params.damping * (k1.vel - k2.vel) +
+          plant.params.stiffness * n.dot(k1.pos - k2.pos) * n;
+    }
+    w.lambda = -w.lltA.solve(rhs);
+    w.a += w.MinvJt * w.lambda;
+    if (!plant.params.unilateral)
+      break;
+    std::vector<int> keep;
+    for (int i = 0; i < nc; ++i)
+      if (world_normal(plant.contacts[w.active[i]], d)
+              .dot(w.lambda.segment<3>(3 * i)) >= 0)
+        keep.push_back(i);
+    if (static_cast<int>(keep.size()) == nc)
+      break;
+    std::vector<int> next;
+    for (int i : keep)
+      next.push_back(w.active[i]);
+    for (auto &s : w.slot)
+      if (s >= 0) {
+        const auto it = std::find(keep.begin(), keep.end(), s);
+        s = it == keep.end() ? -1 : static_cast<int>(it - keep.begin());
+      }
+    w.active = std::move(next);
+  }
 }
 
 void forward_diff(const Plant &plant, Workspace &w, const Vec &q,
