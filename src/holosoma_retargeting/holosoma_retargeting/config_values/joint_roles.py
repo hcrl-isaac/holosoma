@@ -5,6 +5,7 @@ from __future__ import annotations
 JOINT_ROLES: dict[str, dict[str, tuple[str, ...]]] = {
     "t1": {
         "waist": ("Waist",),
+        "hip_pitch": ("Left_Hip_Pitch", "Right_Hip_Pitch"),
         "hip_yaw": ("Left_Hip_Yaw", "Right_Hip_Yaw"),
         "shoulder_pitch": ("Left_Shoulder_Pitch", "Right_Shoulder_Pitch"),
         "shoulders": ("Left_Shoulder_Pitch", "Left_Shoulder_Roll", "Right_Shoulder_Pitch", "Right_Shoulder_Roll"),
@@ -15,6 +16,7 @@ JOINT_ROLES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "t2": {
         "waist": ("waist_pitch_joint", "waist_roll_joint", "waist_yaw_joint"),
+        "hip_pitch": ("left_hip_pitch_joint", "right_hip_pitch_joint"),
         "hip_yaw": ("left_hip_yaw_joint", "right_hip_yaw_joint"),
         "shoulder_pitch": ("left_shoulder_pitch_joint", "right_shoulder_pitch_joint"),
         "shoulders": (
