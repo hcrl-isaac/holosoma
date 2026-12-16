@@ -77,7 +77,9 @@ def load_motion(path: Path, model: mujoco.MjModel, quat: str = "wxyz") -> tuple[
 
 
 def resample(qpos: np.ndarray, fps: float, hz: float = HZ) -> np.ndarray:
-    """The motion at ``hz``: joints and base position linear, base orientation slerped."""
+    """The motion at ``hz``: joints and base position linear, base orientation slerped. An empty motion stays empty."""
+    if len(qpos) == 0:
+        return qpos.copy()
     t = np.arange(len(qpos)) / fps
     s = np.minimum(np.arange(0.0, t[-1] + 1e-9, 1.0 / hz), t[-1])
     out = np.stack([np.interp(s, t, qpos[:, k]) for k in range(qpos.shape[1])], axis=1)

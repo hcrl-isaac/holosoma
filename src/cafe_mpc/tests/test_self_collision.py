@@ -35,3 +35,11 @@ def test_resample_keeps_unit_quaternions():
     qpos[1, 3:7] = [np.cos(0.5), 0, 0, np.sin(0.5)]
     out = resample(qpos, fps=10.0)
     assert len(out) == 6 and np.allclose(np.linalg.norm(out[:, 3:7], axis=1), 1.0)
+
+
+def test_empty_and_single_frame_motions():
+    model = robot_model(ROBOTS["t2"].xml)
+    for n in (0, 1):
+        out = resample(np.tile(_pose(model), (n, 1)), fps=30.0)
+        assert len(out) == n and audit(model, out) == {}
+        assert rows("clip", {}, n)[0]["frames_in_contact"] == 0
