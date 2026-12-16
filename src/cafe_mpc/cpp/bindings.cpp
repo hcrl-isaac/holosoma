@@ -136,6 +136,7 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("q_ref", &Stage::q_ref)
       .def_readwrite("v_ref", &Stage::v_ref)
       .def_readwrite("u_ref", &Stage::u_ref)
+      .def_readwrite("q_weight", &Stage::q_weight)
       .def_readwrite("point_ref", &Stage::point_ref)
       .def_readwrite("point_weight", &Stage::point_weight)
       .def_readwrite("c_ref", &Stage::c_ref)

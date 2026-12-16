@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pinocchio as pin
+from scipy.spatial.transform import Rotation
 
 from cafe_mpc._core import Barrier, Options, Plant, Result, Solver, Stage, StageKind, Weights
 from cafe_mpc.box import BoxContacts
@@ -89,6 +90,13 @@ class MpcCfg:
     """Mean pad distance (m) at which a palm may grasp; a tilted palm flattens as it closes."""
     palm_near: int = 40
     """Steps around a grasp during which an open palm must stay outside its box face."""
+    standoff: float = 0.0
+    """Distance (m) along its face's outward normal that an open palm's target is held off the box while it
+    reaches; eased to 0 at the grasp and release."""
+    standoff_steps: int = 15
+    """Steps from a grasp over which the standoff eases in."""
+    reach_base: float = 1.0
+    """Multiplies the base position weights within ``palm_near`` steps of a grasp, while the palms are open."""
     wrist_rest: float = 0.3
     """Fraction of the way the wrist targets move toward straight while the hands hold nothing; reached
     ``palm_near`` steps after a grasp window ends."""
@@ -221,6 +229,24 @@ class CafeMpc:
         q[:, cols] *= 1.0 - self.cfg.wrist_rest * free[:, None]
         return q
 
+    def _reach_targets(self, ref: Reference) -> None:
+        """Palm targets held off their box faces, and base weights, for the steps around each grasp."""
+        n, nv, cfg = len(ref), self.plant.nv, self.cfg
+        self.palm_ref = ref.points[:, -2:].copy()
+        self.q_weight = np.ones((n, nv))
+        if ref.box is None or not ref.box.held.any():
+            return
+        held = np.flatnonzero(ref.box.held)
+        gap = np.abs(np.arange(n)[:, None] - held[None]).min(1)
+        reach = (gap > 0) & (gap <= cfg.palm_near)
+        self.q_weight[reach, :3] *= cfg.reach_base
+        ease = 0.5 - 0.5 * np.cos(np.pi * np.clip(gap / max(cfg.standoff_steps, 1), 0.0, 1.0))
+        ease *= reach
+        rot = Rotation.from_quat(ref.q[:, self.model.nq + 3 : self.model.nq + 7])
+        for side, (axis, sign) in enumerate(ref.box.faces):
+            out = rot.apply(sign * np.eye(3)[axis])
+            self.palm_ref[:, side] += cfg.standoff * ease[:, None] * out
+
     def prepare(self, ref: Reference, sole_frames: list[str]) -> None:
         """Build every stage of a clip."""
         self._sole_ids = [self.model.getFrameId(f) for f in sole_frames]
@@ -231,6 +257,7 @@ class CafeMpc:
         self.u_guess = np.array([self._torque_guess(ref, i) for i in range(n)])
         self.c_ref = np.array([self.plant.centroidal(ref.q[i], ref.v[i]) for i in range(n)])
         self.q_ref = self._rest_wrists(ref)
+        self._reach_targets(ref)
         self.whole = [self._whole_body_stage(i) for i in range(n)]
         # past the clip's end the robot holds its last pose
         self.hold = self._whole_body_stage(n - 1, (ref.planted[-1], ref.planted[-1]), hold=True)
@@ -259,7 +286,8 @@ class CafeMpc:
             active, closing, opened = self.box.schedule(track or ref.box, i, cfg.palm_near, hold)
             s.active, s.closing, s.open = s.active + active, s.closing + closing, s.open + opened
         s.q_ref, s.v_ref, s.u_ref = self.q_ref[i], ref.v[i], np.zeros(self.plant.nu)
-        s.point_ref = ref.points[i].T
+        s.point_ref = np.r_[ref.points[i, :-2], self.palm_ref[i]].T
+        s.q_weight = self.q_weight[i]
         free = np.where(np.repeat(planted, 2), cfg.planted_sole, self._free_weight)
         s.point_weight = np.r_[free, np.full(2, cfg.palm)]
         return s

@@ -25,6 +25,7 @@ struct Stage {
   Vec c_ref;                // centroidal (9)
   Mat contact_pos;          // 3 x active, world, where centroidal forces act
   Mat cone_mult; // 5 x active, friction-cone multipliers; empty reads as zero
+  Vec q_weight;  // per tangent coordinate, times Weights::q; empty is ones
 };
 
 struct Barrier {

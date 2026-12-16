@@ -173,7 +173,7 @@ ROBOTS: dict[str, RobotCfg] = {
             ".*_ankle_roll_joint": 0.01334,
         },
         joint_weight={".*_ankle_.*": 0.2, "waist_.*": 2.0},
-        wrist_joints=r".*_wrist_(pitch|yaw)_joint",
+        wrist_joints=r".*_wrist_(yaw|roll)_joint",
         self_parts={
             "hand": r"{s}_(wrist_.*|.*_(metacarpal|proximal|distal))_link",
             "elbow": r"{s}_elbow_.*_link",

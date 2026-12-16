@@ -251,13 +251,16 @@ void Solver::eval_whole_body(Workspace &w, const Stage &s, const Stage *next,
   Vec e(nv);
   pin::difference(m, s.q_ref, q, e);
   const double wq = dt * s.weight;
-  n.cost += 0.5 * wq * e.dot(weights.q.cwiseProduct(e));
+  const Vec wqv = s.q_weight.size() == nv
+                      ? Vec(weights.q.cwiseProduct(s.q_weight))
+                      : weights.q;
+  n.cost += 0.5 * wq * e.dot(wqv.cwiseProduct(e));
   const Vec ev = v - s.v_ref;
   n.cost += 0.5 * wq * ev.dot(weights.v.cwiseProduct(ev));
   if (diff) {
     Mat Jd = Mat::Zero(nv, nv);
     pin::dDifference(m, s.q_ref, q, Jd, pin::ARG1);
-    const Mat WJ = wq * weights.q.asDiagonal() * Jd;
+    const Mat WJ = wq * wqv.asDiagonal() * Jd;
     n.lx.head(nv) += WJ.transpose() * e;
     n.lxx.topLeftCorner(nv, nv).noalias() += Jd.transpose() * WJ;
     n.lx.tail(nv) += wq * weights.v.cwiseProduct(ev);
