@@ -14,9 +14,9 @@ from holosoma_retargeting.config_types.robot import RobotConfig
 from holosoma_retargeting.config_types.terms import SolverTerms, preset_terms
 from holosoma_retargeting.data_utils import amass_source, smpl_fk
 from holosoma_retargeting.src import stance_windows
-from holosoma_retargeting.src.interaction_mesh_retargeter import InteractionMeshRetargeter
+from holosoma_retargeting.src.interaction_mesh_retargeter import InteractionMeshRetargeter, actuated_joint_ids
 from holosoma_retargeting.src.limb_retarget import rescale_to_robot_limbs
-from holosoma_retargeting.src.source_angles import t1_joint_angle_targets
+from holosoma_retargeting.src.source_angles import joint_angle_targets
 
 T1_MODEL = Path(__file__).resolve().parents[1] / "holosoma_retargeting" / "models" / "t1" / "t1_23dof.xml"
 
@@ -98,7 +98,7 @@ def test_limb_rescale_keeps_a_horizontal_segments_drop():
 @pytest.mark.parametrize("fmt", sorted(DEMO_JOINTS_REGISTRY))
 def test_joint_angle_hinges_resolve_by_name(fmt):
     names = DEMO_JOINTS_REGISTRY[fmt]
-    targets = t1_joint_angle_targets(np.random.default_rng(0).normal(size=(3, len(names), 3)), names)
+    targets = joint_angle_targets(np.random.default_rng(0).normal(size=(3, len(names), 3)), names)
     hinges = {"Left_Elbow_Yaw", "Right_Elbow_Yaw", "Left_Knee_Pitch", "Right_Knee_Pitch"}
     assert set(targets) == (set() if fmt == "g1fk" else hinges)
 
@@ -106,7 +106,7 @@ def test_joint_angle_hinges_resolve_by_name(fmt):
 def test_a_right_angle_elbow_reads_pi_over_two_signed_to_its_range():
     names = ["L_Shoulder", "L_Elbow", "L_Wrist", "R_Shoulder", "R_Elbow", "R_Wrist"]
     joints = np.array([[[0, 0, 0], [0, 0, -1], [1, 0, -1], [0, 0, 0], [0, 0, -1], [1, 0, -1]]], dtype=float)
-    targets = t1_joint_angle_targets(joints, names)
+    targets = joint_angle_targets(joints, names)
     assert targets["Left_Elbow_Yaw"][0] == pytest.approx(-np.pi / 2)
     assert targets["Right_Elbow_Yaw"][0] == pytest.approx(np.pi / 2)
 
@@ -165,3 +165,89 @@ def test_a_frozen_velocity_map_raises():
     stub._build_transform_qdot_to_qvel_fast = lambda: np.zeros((stub.robot_model.nv, stub.robot_model.nq))
     with pytest.raises(RuntimeError, match="frozen"):
         InteractionMeshRetargeter._check_velocity_map(stub)
+
+
+def _t1_arm_stub():
+    stub = _t1_solver_stub(arm_branch_pairs=(("RightArm", "RightForeArm", "AR1", "AR3"),), arm_branch_err=35.0)
+    model = stub.robot_model
+    stub.demo_joints = ["RightArm", "RightForeArm"]
+    stub._branch_data = None
+    stub.q_a_indices = np.arange(model.nq)
+    stub.q_a_lb, stub.q_a_ub = np.full(model.nq, -np.pi), np.full(model.nq, np.pi)
+    for j in range(model.njnt):
+        if model.jnt_limited[j]:
+            stub.q_a_lb[model.jnt_qposadr[j]], stub.q_a_ub[model.jnt_qposadr[j]] = model.jnt_range[j]
+    for name in ("_body_id", "_upper_arm_err", "_shoulder_cols"):
+        setattr(stub, name, getattr(InteractionMeshRetargeter, name).__get__(stub))
+    return stub
+
+
+def test_the_shoulder_hinges_are_pitch_then_roll():
+    stub = _t1_arm_stub()
+    model = stub.robot_model
+    cols = stub._shoulder_cols("AR1", "AR3")
+    names = [next(model.joint(j).name for j in range(model.njnt) if model.jnt_qposadr[j] == c) for c in cols]
+    assert names == ["Right_Shoulder_Pitch", "Right_Shoulder_Roll"]
+
+
+def test_the_arm_seed_recovers_the_source_upper_arm_direction():
+    stub = _t1_arm_stub()
+    cols = stub._shoulder_cols("AR1", "AR3")
+    q_src = np.copy(stub.robot_model.qpos0)
+    q_src[cols] = (-0.5, 1.2)
+    data = mujoco.MjData(stub.robot_model)
+    data.qpos[:] = q_src
+    mujoco.mj_kinematics(stub.robot_model, data)
+    src = np.stack([data.xpos[stub._body_id("AR1")], data.xpos[stub._body_id("AR3")]])
+    q = np.copy(stub.robot_model.qpos0)
+    assert stub._upper_arm_err(q, src, 0) > 35.0
+    q[cols] = InteractionMeshRetargeter._arm_seed(stub, q, src, 0, cols, q[cols])
+    assert stub._upper_arm_err(q, src, 0) < 8.0  # within 5 deg of the 3 deg grid's best
+
+
+def _hand_contact_stub():
+    # keypoints: 0 hand, 1 hip, 2 knee; one hand on one thigh, wrist rows unused here
+    return SimpleNamespace(
+        hand_contact_weight=1.0,
+        hand_contact_range=(0.03, 0.05),
+        hand_contact_specs=((0, ((1, 2),), (10, 11), (20,), np.array([], dtype=int), np.array([], dtype=int)),),
+    )
+
+
+def test_hand_contact_is_full_on_the_thigh_and_fades_to_zero_off_it():
+    hip, knee = np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, 0.6])
+    gaps = (0.0, 0.03, 0.04, 0.05, 0.2)
+    src = np.stack([np.stack([knee + [0.0, d, 0.2], hip, knee]) for d in gaps])
+    levels = InteractionMeshRetargeter._hand_contact_levels(_hand_contact_stub(), src)
+    np.testing.assert_allclose(levels[:, 0], [1.0, 1.0, 0.5, 0.0, 0.0], atol=1e-9)
+
+
+def test_hand_contact_off_has_no_levels():
+    stub = _hand_contact_stub()
+    stub.hand_contact_weight = 0.0
+    assert InteractionMeshRetargeter._hand_contact_levels(stub, np.zeros((5, 3, 3))).size == 0
+
+
+def test_only_hand_leg_pairs_take_the_contact_level():
+    stub = _hand_contact_stub()
+    level = np.array([0.7])
+    assert InteractionMeshRetargeter._hand_contact_level_of_pair(stub, 11, 20, level) == 0.7
+    assert InteractionMeshRetargeter._hand_contact_level_of_pair(stub, 20, 10, level) == 0.7
+    assert InteractionMeshRetargeter._hand_contact_level_of_pair(stub, 10, 11, level) == 0.0
+
+
+def test_a_pointed_foot_drops_its_heading_and_a_flat_one_keeps_it():
+    fwd = np.array([[1.0, 0.0, 0.0], [0.65, 0.0, -0.76], [0.4, 0.0, -0.92], [0.0, 1.0, -0.1]])
+    yaw, scale = InteractionMeshRetargeter.foot_heading(fwd, (0.5, 0.8))
+    np.testing.assert_allclose(yaw, [0.0, 0.0, 0.0, np.pi / 2], atol=1e-9)
+    assert scale[0] == 1.0 and 0.0 < scale[1] < 1.0 and scale[2] == 0.0 and scale[3] == 1.0
+
+
+@pytest.mark.parametrize("free", ['<freejoint name="world_joint"/>', "<freejoint/>"])
+def test_a_named_free_joint_does_not_shift_the_joint_limits(free):
+    m = mujoco.MjModel.from_xml_string(
+        f"""<mujoco><compiler angle="radian"/><worldbody><body>{free}<geom size="0.1"/>
+        <body><joint name="a" range="-1 1"/><geom size="0.1"/><body><joint name="b" range="-2 2"/><geom size="0.1"/>
+        </body></body></body></worldbody></mujoco>"""
+    )
+    assert m.jnt_range[actuated_joint_ids(m), 1].tolist() == [1.0, 2.0]

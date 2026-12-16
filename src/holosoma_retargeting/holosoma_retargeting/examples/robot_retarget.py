@@ -33,11 +33,12 @@ from holosoma_retargeting.config_types.retargeting import RetargetingConfig  # n
 from holosoma_retargeting.config_types.robot import RobotConfig  # noqa: E402
 from holosoma_retargeting.config_types.task import TaskConfig  # noqa: E402
 from holosoma_retargeting.config_types.terms import SolverTerms, preset_terms  # noqa: E402
+from holosoma_retargeting.config_values.joint_roles import JOINT_ROLES  # noqa: E402
 from holosoma_retargeting.src import ball_contact  # noqa: E402
 from holosoma_retargeting.src.interaction_mesh_retargeter import (  # noqa: E402
     InteractionMeshRetargeter,  # type: ignore[import-not-found]
 )
-from holosoma_retargeting.src.source_angles import t1_joint_angle_targets  # noqa: E402
+from holosoma_retargeting.src.source_angles import joint_angle_targets  # noqa: E402
 from holosoma_retargeting.src.utils import (  # noqa: E402
     augment_object_poses,
     calculate_scale_factor,
@@ -541,6 +542,67 @@ def build_retargeter_kwargs_from_config(
     return kwargs
 
 
+def _hand_contact_specs(retargeter, terms: SolverTerms, roles: dict[str, tuple[str, ...]]) -> tuple:
+    """Per-hand keypoints, collision geoms and wrist rows for the hand-on-thigh contact term.
+
+    Returns:
+        One ``(hand kp, ((hip kp, knee kp), ...), hand geoms, leg geoms, wrist rows, arm rows)`` per hand the source
+        has; arm rows are the joints that move the hand but not the legs, the only ones the term may move.
+    """
+    names = list(retargeter.laplacian_match_links.keys())
+    m = retargeter.robot_model
+    # (hand, hip, knee) keypoint names per side, in the SMPL-H or the LAFAN1 naming
+    chains = {}
+    for side, a, b in (("left", "L", "Left"), ("right", "R", "Right")):
+        for chain in ((f"{a}_Wrist", f"{a}_Hip", f"{a}_Knee"), (f"{b}Hand", f"{b}UpLeg", f"{b}Leg")):
+            if all(n in names for n in chain):
+                chains[side] = chain
+                break
+    thighs = tuple((names.index(u), names.index(k)) for _, u, k in chains.values())
+
+    def geoms(side_bodies: list[str]) -> tuple[int, ...]:
+        ids = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b) for b in side_bodies}
+        missing = [b for b in side_bodies if mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b) < 0]
+        if missing:
+            raise ValueError(f"hand-contact bodies missing from the robot: {missing}")
+        return tuple(g for g in range(m.ngeom) if m.geom_bodyid[g] in ids and m.geom_contype[g])
+
+    hand_parts = [b.strip() for b in terms.hand_contact_hand_bodies.split(",") if b.strip()]
+    leg_parts = [b.strip() for b in terms.hand_contact_leg_bodies.split(",") if b.strip()]
+    legs = geoms([f"{s}_{b}" for s in ("left", "right") for b in leg_parts])
+
+    def ancestors(bodies: list[str]) -> set[int]:
+        out = set()
+        for b in bodies:
+            i = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b)
+            while i > 0:
+                out.add(i)
+                i = m.body_parentid[i]
+        return out
+
+    leg_chain = ancestors([f"{s}_{b}" for s in ("left", "right") for b in leg_parts])
+    specs = []
+    for side, chain in chains.items():
+        wrist = tuple(j for j in roles.get("wrist", ()) if j.startswith(side))
+        arm_bodies = ancestors([f"{side}_{b}" for b in hand_parts]) - leg_chain
+        arm = tuple(
+            m.joint(j).name
+            for j in range(m.njnt)
+            if m.jnt_bodyid[j] in arm_bodies and m.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE
+        )
+        specs.append(
+            (
+                names.index(chain[0]),
+                thighs,
+                geoms([f"{side}_{b}" for b in hand_parts]),
+                legs,
+                retargeter._resolve_joint_rows(wrist),
+                retargeter._resolve_joint_rows(arm),
+            )
+        )
+    return tuple(specs)
+
+
 def initialize_robot_pose(
     task_type: TaskType,
     data_format: str,
@@ -755,35 +817,53 @@ def main(cfg: RetargetingConfig) -> None:
     retargeter.teleport_guard = terms.teleport_guard
     if not terms.foot_sticking:
         retargeter.activate_foot_sticking = False
-    # the G1 config's hand-tuned regularizers translated to the T1: a waist posture cost, and elbow
+    roles = JOINT_ROLES.get(robot)
+    # the G1 config's hand-tuned regularizers translated to the T1 and T2: a waist posture cost, and elbow
     # flexion capped to the same 2/3 of its range the G1's elbow gets
-    if terms.t1_manual and robot == "t1":
-        _rows = retargeter._resolve_joint_rows(("Waist",))
+    if terms.manual_posture and roles is not None:
+        _rows = retargeter._resolve_joint_rows(roles["waist"])
         retargeter.Q_diag[_rows] = terms.waist_cost
         # hip yaw's axis is nearly collinear with the thigh, so keypoints barely observe it
         _hy = terms.hip_yaw_cost
         if _hy > 0:
-            retargeter.Q_diag[retargeter._resolve_joint_rows(("Left_Hip_Yaw", "Right_Hip_Yaw"))] = _hy
+            retargeter.Q_diag[retargeter._resolve_joint_rows(roles["hip_yaw"])] = _hy
         # Shoulder_Pitch runs to -190 deg, so a hand in front is also reachable with the arm swung over
         # the back, and a posture cost makes that branch pay
         _sc = terms.shoulder_cost
         if _sc > 0:
-            retargeter.Q_diag[retargeter._resolve_joint_rows(("Left_Shoulder_Pitch", "Right_Shoulder_Pitch"))] = _sc
+            retargeter.Q_diag[retargeter._resolve_joint_rows(roles["shoulder_pitch"])] = _sc
         # Elbow_Pitch is the upper-arm twist: same hand position with the elbow apex either way
         _tw = terms.twist_cost
         if _tw > 0:
-            retargeter.Q_diag[retargeter._resolve_joint_rows(("Left_Elbow_Pitch", "Right_Elbow_Pitch"))] = _tw
+            retargeter.Q_diag[retargeter._resolve_joint_rows(roles["twist"])] = _tw
+        # the T2's wrists sit past the last keypoint, so only this cost holds them
+        if terms.wrist_cost > 0 and roles["wrist"]:
+            retargeter.Q_diag[retargeter._resolve_joint_rows(roles["wrist"])] = terms.wrist_cost
+        # a hip yaw range far past a human's lets the solve twist a leg around and make it up with roll and pitch
+        if terms.hip_yaw_cap is not None:
+            _rows_hy = retargeter._resolve_joint_rows(roles["hip_yaw"])
+            retargeter.q_a_lb[_rows_hy] = np.maximum(retargeter.q_a_lb[_rows_hy], -terms.hip_yaw_cap)
+            retargeter.q_a_ub[_rows_hy] = np.minimum(retargeter.q_a_ub[_rows_hy], terms.hip_yaw_cap)
+        # past ~70 deg of extension the leg reaches its keypoints again flipped behind, with roll at its stop
+        if terms.hip_extension_cap is not None:
+            _rows_hp = retargeter._resolve_joint_rows(roles["hip_pitch"])
+            retargeter.q_a_ub[_rows_hp] = np.minimum(retargeter.q_a_ub[_rows_hp], terms.hip_extension_cap)
         _cap = terms.elbow_cap
         if _cap is not None:
-            _left = retargeter._resolve_joint_rows(("Left_Elbow_Yaw",))
-            _right = retargeter._resolve_joint_rows(("Right_Elbow_Yaw",))
+            _left = retargeter._resolve_joint_rows(roles["elbow"][:1])
+            _right = retargeter._resolve_joint_rows(roles["elbow"][1:])
             retargeter.q_a_lb[_left] = np.maximum(retargeter.q_a_lb[_left], -_cap)
             retargeter.q_a_ub[_right] = np.minimum(retargeter.q_a_ub[_right], _cap)
         logger.info(
-            "T1 manual regularizers: waist cost %.2f, elbow flexion cap %s",
+            "%s manual regularizers: waist cost %.2f, elbow flexion cap %s, hip yaw cap %s, hip extension cap %s",
+            robot.upper(),
             retargeter.Q_diag[_rows][0],
             "the robot limit" if _cap is None else f"{_cap:.2f}",
+            terms.hip_yaw_cap,
+            terms.hip_extension_cap,
         )
+    elif terms.hip_yaw_cap is not None or terms.hip_extension_cap is not None:
+        logger.warning("Hip caps are off: they apply only with manual_posture on a robot with joint roles")
 
     # the root quaternion rows (qpos 3..6) otherwise get a knee's scalar smoothing, which lets the torso
     # swing frame to frame while the joints look smooth
@@ -805,7 +885,7 @@ def main(cfg: RetargetingConfig) -> None:
     # elbow-swivel solutions in one frame
     _tws = terms.twist_smooth
     if _tws > 0 and retargeter.q_a_init_idx == -7:
-        _smooth_rows(retargeter)[retargeter._resolve_joint_rows(("Left_Elbow_Pitch", "Right_Elbow_Pitch"))] = _tws
+        _smooth_rows(retargeter)[retargeter._resolve_joint_rows(roles["twist"] if roles else ())] = _tws
         logger.info("Twist-joint smoothing weight: %.1f", _tws)
 
     # self-collision shaping: per-iteration escape cap, soft margin repulsion
@@ -820,14 +900,13 @@ def main(cfg: RetargetingConfig) -> None:
     retargeter.body_contact_root = terms.body_contact_root
     # straight-arm twist prior: weight fades to zero once the source elbow bends past ~25 deg
     _tp = terms.straight_twist_weight
-    if _tp > 0 and robot == "t1":
-        _ang = t1_joint_angle_targets(human_joints, retargeter.demo_joints)
-        if "Left_Elbow_Yaw" in _ang and "Right_Elbow_Yaw" in _ang:
-            _bend = np.stack([np.abs(_ang["Left_Elbow_Yaw"]), np.abs(_ang["Right_Elbow_Yaw"])], 1)
+    if _tp > 0 and roles is not None:
+        _ang = joint_angle_targets(human_joints, retargeter.demo_joints, robot)
+        _el, _er = roles["elbow"]
+        if _el in _ang and _er in _ang:
+            _bend = np.stack([np.abs(_ang[_el]), np.abs(_ang[_er])], 1)
             retargeter.twist_prior_seq = _tp * np.clip(1.0 - np.degrees(_bend) / 25.0, 0.0, 1.0)
-            retargeter.twist_rows = [
-                int(retargeter._resolve_joint_rows((n,))[0]) for n in ("Left_Elbow_Pitch", "Right_Elbow_Pitch")
-            ]
+            retargeter.twist_rows = [int(retargeter._resolve_joint_rows((n,))[0]) for n in roles["twist"]]
             logger.info(
                 "Straight-arm twist prior: w=%.1f, active on %.0f%% of frames",
                 _tp,
@@ -853,25 +932,91 @@ def main(cfg: RetargetingConfig) -> None:
         retargeter.arm_plane_weight = _apw
         logger.info("Arm-plane term: w=%.1f on %d arms", _apw, len(_tri))
 
+    if terms.leg_plane_weight > 0:
+        _names = list(retargeter.laplacian_match_links.keys())
+        _legs = [
+            t
+            for t in (
+                ("L_Hip", "L_Knee", "L_Ankle"),
+                ("R_Hip", "R_Knee", "R_Ankle"),
+                ("LeftUpLeg", "LeftLeg", "LeftFoot"),
+                ("RightUpLeg", "RightLeg", "RightFoot"),
+            )
+            if all(n in _names for n in t)
+        ]
+        retargeter.leg_plane_triples = tuple(_legs)
+        retargeter.leg_plane_weight = terms.leg_plane_weight
+        logger.info("Leg-plane term: w=%.1f on %d legs", terms.leg_plane_weight, len(_legs))
+        if not _legs:
+            logger.warning("Leg-plane term is off: the %s source has no hip-knee-ankle chain", data_format)
+
+    if terms.pelvis_tilt_weight > 0:
+        _pk = ("Hips", "Spine", "LeftUpLeg", "RightUpLeg")
+        _hip_link = retargeter.laplacian_match_links.get("LeftUpLeg")
+        if all(n in retargeter.demo_joints for n in _pk) and _hip_link is not None:
+            _h, _s, _l, _r = (human_joints[:, retargeter.demo_joints.index(n)] for n in _pk)
+            _lat = _l - _r
+            _lat /= np.linalg.norm(_lat, axis=1, keepdims=True) + 1e-9
+            _up = _s - _h
+            _up -= (_up * _lat).sum(1, keepdims=True) * _lat
+            _up /= np.linalg.norm(_up, axis=1, keepdims=True) + 1e-9
+            _c = terms.pelvis_pitch_offset
+            retargeter.pelvis_up_seq = np.cos(_c) * _up + np.sin(_c) * np.cross(_lat, _up)
+            _bid = retargeter._body_id(_hip_link)
+            retargeter.pelvis_body = retargeter.robot_model.body(retargeter.robot_model.body_parentid[_bid]).name
+            retargeter.pelvis_tilt_weight = terms.pelvis_tilt_weight
+            retargeter.pelvis_lat_seq = _lat
+            retargeter.pelvis_yaw_weight = terms.pelvis_yaw_weight
+            logger.info("Pelvis-tilt term: w=%.1f on %s", terms.pelvis_tilt_weight, retargeter.pelvis_body)
+        else:
+            logger.warning("Pelvis-tilt term is off: the %s source has no hips-spine and hip keypoints", data_format)
+
+    if terms.arm_branch_err > 0:
+        _map = retargeter.laplacian_match_links
+        retargeter.arm_branch_pairs = tuple(
+            (s, e, _map[s], _map[e])
+            for s, e in (
+                ("L_Shoulder", "L_Elbow"),
+                ("R_Shoulder", "R_Elbow"),
+                ("LeftArm", "LeftForeArm"),
+                ("RightArm", "RightForeArm"),
+            )
+            if s in _map and e in _map
+        )
+        retargeter.arm_branch_err = terms.arm_branch_err
+        retargeter.arm_branch_lookback = terms.arm_branch_lookback
+        retargeter.arm_branch_weight = terms.arm_branch_weight
+        logger.info("Arm-branch repair: %.0f deg on %d arms", terms.arm_branch_err, len(retargeter.arm_branch_pairs))
+
+    if terms.hand_contact_weight > 0:
+        retargeter.hand_contact_specs = _hand_contact_specs(retargeter, terms, JOINT_ROLES.get(robot, {}))
+        retargeter.hand_contact_weight = terms.hand_contact_weight
+        retargeter.hand_contact_range = terms.hand_contact_range
+        retargeter.hand_contact_wrist_relax = terms.hand_contact_wrist_relax
+        logger.info(
+            "Hand-contact term: w=%.1f on %d hands", terms.hand_contact_weight, len(retargeter.hand_contact_specs)
+        )
+
     # shoulder pitch/roll can overshoot the source arm's angular rate on fast arm motion
     _shs = terms.shoulder_smooth
     if _shs > 0 and retargeter.q_a_init_idx == -7:
-        _shoulders = ("Left_Shoulder_Pitch", "Left_Shoulder_Roll", "Right_Shoulder_Pitch", "Right_Shoulder_Roll")
+        _shoulders = roles["shoulders"] if roles else ()
         _smooth_rows(retargeter)[retargeter._resolve_joint_rows(_shoulders)] = _shs
         logger.info("Shoulder smoothing weight: %.1f", _shs)
 
     _jaw = terms.joint_angle_weight
-    if _jaw > 0 and robot == "t1":
+    if _jaw > 0 and roles is not None:
         retargeter.joint_angle_weight = _jaw
-        retargeter.joint_angle_targets = t1_joint_angle_targets(human_joints, retargeter.demo_joints)
+        retargeter.joint_angle_targets = joint_angle_targets(human_joints, retargeter.demo_joints, robot)
         # no keypoint observes the head (its joints lie on the neck axis), so lafan_source writes its angles
         _head = Path(data_path) / f"{task_name}_head.npy"
         if data_format == "lafan" and _head.exists():
             _yaw_pitch = np.load(_head)
             if len(_yaw_pitch) != len(human_joints):
                 raise ValueError(f"{_head.name} has {len(_yaw_pitch)} frames but the source has {len(human_joints)}")
-            retargeter.joint_angle_targets["AAHead_yaw"] = _yaw_pitch[:, 0]
-            retargeter.joint_angle_targets["Head_pitch"] = _yaw_pitch[:, 1]
+            _head_yaw, _head_pitch = roles["head"]
+            retargeter.joint_angle_targets[_head_yaw] = _yaw_pitch[:, 0]
+            retargeter.joint_angle_targets[_head_pitch] = _yaw_pitch[:, 1]
         if retargeter.joint_angle_targets:
             _m = {k: round(float(np.abs(v).mean()), 2) for k, v in retargeter.joint_angle_targets.items()}
             logger.info("Joint-angle tracking w=%.1f, source |angle| means: %s", _jaw, _m)
@@ -1014,7 +1159,9 @@ def main(cfg: RetargetingConfig) -> None:
     _fyw = terms.foot_yaw_weight
     if _fyw > 0 and len(_ankles) == 2:
         _fwd = human_joints[:, _toe_idx] - human_joints[:, retargeter.ankle_kp_cols]
-        retargeter.foot_yaw_seq = np.arctan2(_fwd[..., 1], _fwd[..., 0])
+        retargeter.foot_yaw_seq, retargeter.foot_yaw_scale_seq = InteractionMeshRetargeter.foot_heading(
+            _fwd, terms.foot_yaw_fade
+        )
         retargeter.foot_yaw_weight = _fyw
         logger.info("Foot heading term: w=%.1f", _fyw)
     logger.info(
