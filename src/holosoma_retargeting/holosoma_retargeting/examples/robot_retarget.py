@@ -731,6 +731,32 @@ def determine_output_path(
 # ----------------------------- Main -----------------------------
 
 
+def _polish_saved(retargeter: InteractionMeshRetargeter, path: Path, urdf: str, overrides: str) -> None:
+    """Replace the saved clip's robot motion with its whole-clip polish (``trajectory_polish.polish``)."""
+    import json
+    from dataclasses import asdict
+
+    from scipy.spatial.transform import Rotation
+
+    from holosoma_retargeting.src.trajectory_polish import PolishCfg, polish
+
+    data = dict(np.load(path, allow_pickle=False))
+    qpos = np.asarray(data["qpos"], dtype=float)
+    xml = Path(urdf).with_suffix(".xml")
+    nr = mujoco.MjModel.from_xml_path(str(xml)).nq
+    box, half = None, None
+    if retargeter.has_dynamic_object and qpos.shape[1] >= nr + 7:
+        center, half = retargeter._object_box()
+        box = qpos[:, nr : nr + 7].copy()
+        box[:, :3] += Rotation.from_quat(box[:, [4, 5, 6, 3]]).apply(center)
+    cfg = PolishCfg(**json.loads(overrides or "{}"))
+    robot, report = polish(qpos[:, :nr], float(data["fps"]), xml, box, half, cfg)
+    data["qpos"] = np.concatenate([robot, qpos[:, nr:]], axis=1)
+    data["polish"] = json.dumps({"cfg": asdict(cfg), "report": report})
+    np.savez(path, **data)
+    logger.info("Polished: %s", json.dumps(report))
+
+
 def main(cfg: RetargetingConfig) -> None:
     """Main retargeting pipeline.
     Args:
@@ -1340,6 +1366,8 @@ def main(cfg: RetargetingConfig) -> None:
         original=not cfg.augmentation,
         dest_res_path=dest_res_path,
     )
+    if terms.polish:
+        _polish_saved(retargeter, Path(dest_res_path), constants.ROBOT_URDF_FILE, terms.polish_cfg)
     if terms.dump_targets and retargeter._dump_targets is not None:
         np.save(terms.dump_targets, np.asarray(retargeter._dump_targets))
         logger.info("Wrote %d target frames", len(retargeter._dump_targets))

@@ -182,6 +182,11 @@ class SolverTerms:
     step_size: float = 0.0
     """Trust region per SQP iteration (0 = the solver's default)."""
     debug_terms: bool = False
+    polish: bool = False
+    """Re-solve the whole clip once the per-frame solve ends: smooth accelerations and jerks, planted stance feet, held
+    palms fixed on the box, and clearances kept (``src/trajectory_polish.py``)."""
+    polish_cfg: str = ""
+    """JSON overrides of the polish's ``PolishCfg``."""
     dump_targets: str = ""
     """Path to save the solver's per-frame targets to."""
 

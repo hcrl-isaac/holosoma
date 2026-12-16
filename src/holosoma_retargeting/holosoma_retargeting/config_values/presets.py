@@ -24,13 +24,17 @@ _T1_COMMON = {
 
 
 def _t2_self_collision() -> str:
-    """T2 body pairs kept apart: legs, trunk against legs, and each arm against the torso, legs, head and other arm."""
+    """T2 body pairs kept apart: legs, trunk against legs, each arm against the torso, legs, head and other arm, and
+    each hand's links against the other hand's."""
     legs = ("hip_pitch_link", "hip_roll_link", "hip_yaw_link", "knee_pitch_link", "ankle_roll_link")
     forearm = ("elbow_yaw_link", "wrist_pitch_link", "wrist_roll_link")
-    arm = ("elbow_pitch_link", *forearm, "thumb_distal_link", "index_distal_link", "pinky_distal_link")
+    fingers = tuple(f"{f}_distal_link" for f in ("thumb", "index", "middle", "ring", "pinky"))
+    hand = ("wrist_roll_link", "palm_link", *fingers)
+    arm = ("elbow_pitch_link", *forearm, *fingers)
     pairs = [(f"left_{a}", f"right_{b}") for i, a in enumerate(legs) for j, b in enumerate(legs) if abs(i - j) <= 1]
     pairs += [("left_hip_pitch_link", "right_hip_yaw_link"), ("left_hip_yaw_link", "right_hip_pitch_link")]
     pairs += [(f"left_{a}", f"right_{b}") for a in forearm for b in forearm]
+    pairs += [(f"left_{a}", f"right_{b}") for a in hand for b in hand if a not in forearm or b not in forearm]
     for side, other in (("left", "right"), ("right", "left")):
         pairs += [("trunk", f"{side}_{leg}") for leg in legs[1:4]]
         torso = ["trunk", "waist_yaw_link"]
@@ -72,7 +76,7 @@ PRESETS: dict[str, dict] = {
         settle_rounds=60,
         self_collision=_t2_self_collision(),
         self_collision_tol=0.005,
-        self_collision_weight=5000.0,
+        self_collision_weight=20000.0,
         self_collision_margin=0.015,
         t1_manual=False,
         keypoint_weight=0.0,
