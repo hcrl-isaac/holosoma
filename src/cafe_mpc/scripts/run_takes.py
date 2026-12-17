@@ -4,7 +4,8 @@ Each fall is recorded; the motion from TRIM_S before the fall to the restart is 
 begins RESTART_S after the fall at the reference state. Valid spans are what clips may later be cut from.
 
 Args: out dir, workers, takes file (one take per line), kinematic dir (<take>.npz).
-Env: CFG_SET (MpcCfg overrides, JSON), TRIM_S (1.0), RESTART_S (0.5), MIN_SEG_S (2.0),
+Env: CFG_SET (MpcCfg overrides, JSON), TRIM_S (1.0), RESTART_S (0.5), MIN_SEG_S (2.0), RESTART_LONG_S and
+RESTART_WINDOW_S (skip RESTART_LONG_S instead when a restart falls within RESTART_WINDOW_S; default off),
 SIM_TS (MuJoCo step, 0.001), PLAN_DT (whole-take plan step, 0 = the MPC step),
 KIN_WAIT (1 waits for each <take>.npz to appear, for a kinematic dir still being filled).
 """
@@ -23,6 +24,8 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 CFG = json.loads(os.environ.get("CFG_SET", "{}"))
 TRIM_S = float(os.environ.get("TRIM_S", "1.0"))
 RESTART_S = float(os.environ.get("RESTART_S", "0.5"))
+RESTART_LONG_S = float(os.environ.get("RESTART_LONG_S", RESTART_S))
+RESTART_WINDOW_S = float(os.environ.get("RESTART_WINDOW_S", "0"))
 MIN_SEG_S = float(os.environ.get("MIN_SEG_S", "2.0"))
 KIN_WAIT = os.environ.get("KIN_WAIT", "0") == "1"
 SIM_TS = float(os.environ.get("SIM_TS", "0.001"))
@@ -68,9 +71,10 @@ def job(a):
         )
         if d is None:
             break
-        falls.append({"at_s": t + d, "segment_start_s": t})
-        print(f"{take} fell at {t + d:.2f} s", flush=True)
-        t += d + RESTART_S
+        skip = RESTART_LONG_S if falls and d < RESTART_WINDOW_S else RESTART_S
+        falls.append({"at_s": t + d, "segment_start_s": t, "skip_s": skip})
+        print(f"{take} fell at {t + d:.2f} s, restart {skip:.1f} s later", flush=True)
+        t += d + skip
     (out / "roll" / f"{take}.pkl").write_bytes(pickle.dumps(segs))
     valid = [(s["start_s"], s["start_s"] + len(s["q"]) * s["dt"]) for s in segs]
     rep = {
